@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mufy 角色与面具找回助手
 // @namespace    local.mufy.session-recovery
-// @version      3.0.5
+// @version      3.0.6
 // @description  管理 Mufy 角色、收藏、聊天记录、摘录和面具。
 // 来源：小红薯廿叁，仅供交流和学习，禁止二传。
 // @match        https://chat.mufy.ai/*
@@ -13,6 +13,8 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_download
+// @grant        GM_getResourceURL
+// @resource     mufyPixelFont https://fontpixel.com/downloads/fusion-pixel-monospaced-zh-Hans-12px-square.woff2
 // @run-at       document-start
 // ==/UserScript==
 
@@ -22,7 +24,7 @@
   const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const SCRIPT_VERSION = typeof GM_info !== 'undefined' && GM_info?.script?.version
     ? String(GM_info.script.version)
-    : '3.0.5';
+    : '3.0.6';
   const DISPLAY_VERSION = (SCRIPT_VERSION.match(/^\d+(?:\.\d+)*/) || [SCRIPT_VERSION])[0];
   const STABLE_UPDATE_URL = 'https://raw.githubusercontent.com/Star7861/CloudFlare-ImgBed/main/userscripts/mufy-data-assistant/mufy-data-assistant.user.js';
   const UPDATE_CHECK_KEY = 'mufy-recovery-stable-update-check-v2';
@@ -85,6 +87,8 @@
   const DEFAULT_MANUAL_AUTO_CHAT_MESSAGE = '≽^⚈⩊⚈^≼';
   // 一键扣数使用固定的低价非直连模型，不请求模型目录，也不跟随角色页当前选择。
   const MANUAL_AUTO_CHAT_MODEL = { name: 'MUMU-1.5', modelId: 25, modelTemplateId: 67 };
+  const MANUAL_AUTO_CHAT_MODEL_KEY = 'mufy-role-links-only-manual-auto-chat-model-v1';
+  const PROMPT_CHARACTER_LIMIT = 1000;
   const AUTHOR_FOLDER_MIGRATION_KEY = 'mufy-recovery-author-folder-migration-v1';
   const AUTHOR_FOLDER_MAP_KEY = 'mufy-recovery-author-folder-map-v1';
   const AUTO_ADD_FAVORITE_FOLDER_KEY = 'mufy-recovery-auto-add-favorite-folder-v1';
@@ -104,6 +108,7 @@
   let maskDatabasePromise = null;
   let maskStorageWriteQueue = Promise.resolve();
   let maskStorageGeneration = 0;
+  let indexedDbDeletedMaskBatches = [];
   let roleHistoryWriteQueue = Promise.resolve();
   let roleCacheContext = null;
   let roleHistoryGeneration = 0;
@@ -805,6 +810,7 @@
     state.quoteSelectedId = '';
     state.modelMonitorSelectedIds = loadModelMonitorSelection();
     state.modelMonitorRows = [];
+    state.manualAutoModelCatalogRequested = false;
     state.modelMonitorLastChecked = '';
     state.modelMonitorNotify = loadModelMonitorNotify();
     state.sessionlessRoleIds = loadSessionlessRoleIds();
@@ -1355,6 +1361,16 @@
     } catch (_) { return null; }
   }
 
+  function loadManualAutoChatModel() {
+    try {
+      const model = JSON.parse(localStorage.getItem(accountStorageKey(MANUAL_AUTO_CHAT_MODEL_KEY)) || 'null');
+      return model && typeof model.name === 'string' && Number.isSafeInteger(model.modelId)
+        && model.modelId > 0 && Number.isSafeInteger(model.modelTemplateId) && model.modelTemplateId > 0 ? model : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function saveManualAutoChatJob(job) {
     if (!job || typeof job !== 'object') return false;
     try {
@@ -1377,14 +1393,188 @@
   }
 
   function defaultQuoteStyle() {
-    return { theme: 'tarot', background: '#29243d', textColor: '#f6f0ff', accent: '#b89cff', fontSize: 18, fontFamily: 'serif', align: 'left', showRole: true };
+    return { theme: 'tarot', layout: 'auto', background: '#29243d', textColor: '#f6f0ff', accent: '#b89cff', fontSize: 18, fontFamily: 'serif', align: 'left', showRole: true };
+  }
+
+  const MINIMAL_QUOTE_THEMES = {
+    linen: { label: '亚麻留白', background: '#f5f0e6', textColor: '#332b23', accent: '#806344', fontFamily: 'serif', align: 'left' },
+    mist: { label: '雾蓝窄线', background: '#edf3f6', textColor: '#243645', accent: '#46697d', fontFamily: 'sans', align: 'left' },
+    graphite: { label: '石墨夜色', background: '#212529', textColor: '#eeece6', accent: '#bfa97a', fontFamily: 'serif', align: 'center' },
+    porcelain: { label: '白瓷朱印', background: '#f7f4eb', textColor: '#302925', accent: '#b44d41', fontFamily: 'serif', align: 'left' },
+    moon: { label: '暮紫月弧', background: '#292432', textColor: '#f1eae7', accent: '#ac879e', fontFamily: 'serif', align: 'center' },
+    moss: { label: '青苔书脊', background: '#e9eee3', textColor: '#28362d', accent: '#536b55', fontFamily: 'sans', align: 'left' },
+    berry: { label: '莓粉便笺', background: '#fcf1f3', textColor: '#482d39', accent: '#9a526c', fontFamily: 'sans', align: 'left' },
+    silver: { label: '银灰字笺', background: '#eceef0', textColor: '#27323a', accent: '#55626b', fontFamily: 'mono', align: 'left' },
+    typewriter: { label: '打字机', background: '#f3ead5', textColor: '#332d25', accent: '#835c44', fontFamily: 'typewriter', align: 'left' },
+    terminal: { label: '像素终端', background: '#12241d', textColor: '#d5f4dc', accent: '#70bd88', fontFamily: 'pixel', align: 'left' },
+    custom: { label: '自定义牌面', background: '#f5f0e8', textColor: '#332b23', accent: '#806344', fontFamily: 'serif', align: 'left' }
+  };
+
+  function minimalQuoteTheme(theme) {
+    return Object.hasOwn(MINIMAL_QUOTE_THEMES, theme) ? MINIMAL_QUOTE_THEMES[theme] : null;
   }
 
   function effectiveQuoteStyle() {
     const style = state.quoteStyle;
-    return style.theme === 'book'
-      ? { ...style, background: '#fff9ef', textColor: '#352824', accent: '#856556', fontFamily: 'serif', align: 'left' }
-      : style;
+    const preset = minimalQuoteTheme(style.theme);
+    const effective = preset ? { ...style, ...preset, ...style.minimalOptions?.[style.theme] }
+      : style.theme === 'book'
+        ? { ...style, background: '#fff9ef', textColor: '#352824', accent: '#856556', fontFamily: 'song', align: 'left', ...style.bookOptions }
+        : { ...style };
+    if (effective.layout === 'verse') effective.align = 'center';
+    if (effective.layout === 'indent' || effective.layout === 'newspaper') effective.align = 'left';
+    return effective;
+  }
+
+  const QUOTE_TYPEFACES = {
+    serif: 'Georgia, "Noto Serif SC", "Songti SC", SimSun, serif',
+    song: '"Noto Serif SC", "Songti SC", SimSun, serif',
+    kai: '"Kaiti SC", KaiTi, STKaiti, "Noto Serif SC", serif',
+    sans: 'system-ui, sans-serif',
+    bold: '"Microsoft YaHei", "PingFang SC", system-ui, sans-serif',
+    round: '"Yuanti SC", YouYuan, "Hiragino Maru Gothic ProN", "Microsoft YaHei", sans-serif',
+    mono: 'ui-monospace, Consolas, "Microsoft YaHei", monospace',
+    typewriter: '"Courier New", "Noto Serif SC", SimSun, monospace',
+    pixel: '"Mufy Fusion Pixel", "Cubic 11", "Fusion Pixel", Unifont, monospace'
+  };
+
+  // Fusion Pixel Font © 2022 TakWolf, SIL OFL 1.1
+  // https://github.com/TakWolf/fusion-pixel-font/blob/master/LICENSE-OFL
+  let quotePixelFontPromise;
+  function ensureQuotePixelFont() {
+    if (quotePixelFontPromise) return quotePixelFontPromise;
+    quotePixelFontPromise = (async () => {
+      let resource = '';
+      try { if (typeof GM_getResourceURL === 'function') resource = GM_getResourceURL('mufyPixelFont'); } catch (_) {}
+      const fallback = 'https://fontpixel.com/downloads/fusion-pixel-monospaced-zh-Hans-12px-square.woff2';
+      for (const url of [...new Set([resource, fallback].filter(Boolean))]) {
+        try {
+          const face = new FontFace('Mufy Fusion Pixel', `url("${url}") format("woff2")`);
+          document.fonts.add(await face.load());
+          return true;
+        } catch (_) {}
+      }
+      throw new Error('中文像素字体资源不可用');
+    })().catch(error => {
+      quotePixelFontPromise = null;
+      appendRunLog('warn', '中文像素字体加载失败', error);
+      return false;
+    });
+    return quotePixelFontPromise;
+  }
+
+  function quoteTypeface(style) {
+    return Object.hasOwn(QUOTE_TYPEFACES, style.fontFamily) ? QUOTE_TYPEFACES[style.fontFamily] : QUOTE_TYPEFACES.serif;
+  }
+
+  function quoteFontWeight(style) {
+    return style.fontFamily === 'bold' ? 700 : 400;
+  }
+
+  let quoteCustomBackground = '';
+  let quoteBackgroundScope = null;
+  let quoteBackgroundPromise = null;
+  let quoteBackgroundBusy = false;
+
+  async function loadQuoteBackground() {
+    const scope = maskAccountScope;
+    if (!scope) return '';
+    if (quoteBackgroundScope === scope) return quoteBackgroundPromise || quoteCustomBackground;
+    quoteBackgroundScope = scope;
+    quoteCustomBackground = '';
+    const promise = (async () => {
+      try {
+        const record = await readMaskDatabaseRecord(await openMaskDatabase(), 'quote-background:' + scope);
+        const image = /^data:image\/(?:webp|png|jpeg);base64,/i.test(record?.image || '') ? record.image : '';
+        if (quoteBackgroundScope === scope && maskAccountScope === scope) quoteCustomBackground = image;
+        return image;
+      } catch (error) {
+        if (quoteBackgroundScope === scope) quoteBackgroundScope = null;
+        appendRunLog('warn', '读取自定义摘录背景失败', error);
+        return '';
+      }
+    })();
+    quoteBackgroundPromise = promise;
+    return promise;
+  }
+
+  async function saveQuoteBackground(file) {
+    const scope = maskAccountScope;
+    if (!scope || quoteBackgroundBusy) return;
+    quoteBackgroundBusy = true;
+    let objectUrl = '';
+    try {
+      let imageData = '';
+      if (file) {
+        if (!/^image\/(png|jpeg|webp|gif|bmp)$/i.test(file.type)) throw new Error('请选择 PNG、JPEG、WebP、GIF 或 BMP 图片');
+        objectUrl = URL.createObjectURL(file);
+        const image = await loadCanvasImage(objectUrl);
+        if (!image) throw new Error('无法读取所选图片');
+        const ratio = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * ratio));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * ratio));
+        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        imageData = canvas.toDataURL('image/webp', .86);
+      }
+      if (maskAccountScope !== scope) throw new Error('账号已切换，背景未保存');
+      const database = await openMaskDatabase();
+      const key = 'quote-background:' + scope;
+      const tx = database.transaction(MASK_DATABASE_STORE, 'readwrite');
+      const done = transactionDone(tx);
+      const store = tx.objectStore(MASK_DATABASE_STORE);
+      if (imageData) store.put({ accountKey: key, image: imageData });
+      else store.delete(key);
+      await done;
+      const verified = await readMaskDatabaseRecord(database, key);
+      if ((verified?.image || '') !== imageData) throw new Error('背景保存回读失败');
+      if (maskAccountScope === scope) {
+        quoteBackgroundScope = scope;
+        quoteBackgroundPromise = null;
+        quoteCustomBackground = imageData;
+        renderQuoteLibraryModal();
+        showRecoveryNotice(imageData ? '已保存自定义背景' : '已移除自定义背景');
+      }
+    } catch (error) {
+      showRecoveryNotice('背景保存失败：' + explainFailure(error), 'error');
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      quoteBackgroundBusy = false;
+    }
+  }
+
+  function quoteLayout(style) {
+    return ['indent', 'newspaper', 'verse', 'airy'].includes(style.layout) ? style.layout : 'auto';
+  }
+
+  function quoteBody(text, style) {
+    const layout = quoteLayout(style);
+    const paragraphs = ['indent', 'newspaper', 'airy'].includes(layout) || (layout === 'auto' && style.theme === 'book');
+    const content = paragraphs
+      ? bookQuoteParagraphs(text).map(paragraph => `<p>${esc(paragraph)}</p>`).join('')
+      : esc(text);
+    const body = layout === 'newspaper' ? `<div class="mufy-quote-columns">${content}</div>` : content;
+    return `<div class="mufy-quote-preview-text layout-${layout}">${body}</div>`;
+  }
+
+  function applyQuoteStyleVariables(element, style) {
+    element.style.setProperty('--quote-bg', style.background);
+    element.style.setProperty('--quote-color', style.textColor);
+    element.style.setProperty('--quote-accent', style.accent);
+    element.style.setProperty('--quote-size', `${style.fontSize}px`);
+    element.style.setProperty('--quote-font', quoteTypeface(style));
+    element.style.setProperty('--quote-weight', quoteFontWeight(style));
+    element.style.setProperty('--quote-align', style.align);
+    element.style.setProperty('--quote-line-height', style.theme === 'custom' ? Number(style.lineHeight || 1.7) : 1.7);
+    element.style.setProperty('--quote-padding', `${style.theme === 'custom' ? Number(style.padding || 10) : 10}%`);
+    element.style.setProperty('--quote-image-opacity', Number(style.imageOpacity ?? 25) / 100);
+    element.style.setProperty('--quote-vertical', style.vertical === 'middle' ? 'safe center' : style.vertical === 'bottom' ? 'safe end' : 'start');
+    element.style.setProperty('--quote-image', style.theme === 'custom' && quoteBackgroundScope === maskAccountScope && quoteCustomBackground ? `url("${quoteCustomBackground}")` : 'none');
+  }
+
+  function minimalQuoteBack(card, style, text = card.text) {
+    return `${quoteBody(text, style)}${style.showRole
+      ? `<div class="mufy-quote-minimal-byline">${esc(card.characterName)}</div>` : ''}`;
   }
 
   function bookQuoteParagraphs(text) {
@@ -1417,7 +1607,7 @@
   }
 
   function saveQuoteStyle() {
-    try { localStorage.setItem(accountStorageKey(QUOTE_STYLE_KEY), JSON.stringify(state.quoteStyle)); } catch (_) {}
+    try { localStorage.setItem(accountStorageKey(QUOTE_STYLE_KEY), JSON.stringify(state.quoteStyle)); } catch (error) { appendRunLog('error', '摘录样式保存失败', error); showRecoveryNotice('摘录样式未能保存，请检查存储空间。', 'error'); }
   }
 
   const PANEL_THEME_PRESETS = {
@@ -1807,6 +1997,12 @@
       render();
       return;
     }
+    if (state.materialKind === 'prompt' && content.length > PROMPT_CHARACTER_LIMIT) {
+      state.status = `指令超过 ${PROMPT_CHARACTER_LIMIT} 字上限（当前 ${content.length} 字），请缩短后再保存。`;
+      showRecoveryNotice(state.status, 'error', 7000);
+      render();
+      return;
+    }
     const rows = activeMaterialRows();
     const existing = rows.find(row => row.id === state.materialEditingId);
     const next = normalizeMaterialItem({ ...existing, id: existing?.id, title: title || (state.materialKind === 'extra' ? '未命名番外' : '未命名指令'), content, updatedAt: new Date().toISOString() }, state.materialKind);
@@ -1833,7 +2029,20 @@
     }
     const current = String(composer.textarea.value || '');
     const separator = current && !/\n\s*$/.test(current) ? '\n\n' : '';
-    setManualChatTextareaValue(composer.textarea, `${current}${separator}${row.content}`);
+    const combined = `${current}${separator}${row.content}`;
+    if (state.materialKind === 'prompt' && row.content.length > PROMPT_CHARACTER_LIMIT) {
+      state.status = `指令超过 ${PROMPT_CHARACTER_LIMIT} 字上限（当前 ${row.content.length} 字），请缩短指令后再填入。`;
+      showRecoveryNotice(state.status, 'error', 7000);
+      render();
+      return;
+    }
+    if (state.materialKind === 'prompt' && composer.textarea.maxLength === PROMPT_CHARACTER_LIMIT && combined.length > PROMPT_CHARACTER_LIMIT) {
+      state.status = `追加后将超过 ${PROMPT_CHARACTER_LIMIT} 字上限（合计 ${combined.length} 字），请先缩短聊天框或指令内容。`;
+      showRecoveryNotice(state.status, 'error', 7000);
+      render();
+      return;
+    }
+    setManualChatTextareaValue(composer.textarea, combined);
     composer.textarea.focus();
     composer.textarea.setSelectionRange?.(composer.textarea.value.length, composer.textarea.value.length);
     state.status = `已将“${row.title}”追加到聊天输入框，原有内容已保留，尚未发送。`;
@@ -1983,6 +2192,7 @@
     modelMonitorRows: initialModelMonitorSnapshot.rows || [],
     modelMonitorSelectedIds: loadModelMonitorSelection(),
     modelMonitorLoading: false,
+    manualAutoModelCatalogRequested: false,
     modelMonitorLastChecked: initialModelMonitorSnapshot.checkedAt || '',
     modelMonitorError: '',
     modelMonitorNotify: loadModelMonitorNotify(),
@@ -2444,7 +2654,7 @@ roleStateReady = true;
   async function sendManualChatViaApi(job, verifiedEmptySessions, pageAuth) {
     const characterId = String(job.activeCharacterId || '');
     if (await confirmExistingManualChatSession(job, verifiedEmptySessions, pageAuth)) return false;
-    const config = MANUAL_AUTO_CHAT_MODEL;
+    const config = job.model || MANUAL_AUTO_CHAT_MODEL;
     if (manualAutoChatWasStopped()) throw new ManualAutoChatPausedError('任务已暂停');
     if (await confirmExistingManualChatSession(job, verifiedEmptySessions, pageAuth)) return false;
     const controller = new (pageWindow.AbortController || globalThis.AbortController)();
@@ -2877,6 +3087,8 @@ roleStateReady = true;
       showManualAutoChatToast(state.status, { tone: 'error', duration: 9000 });
     } finally {
       manualAutoChatProcessing = false;
+      const controls = panel?.querySelector('#mufy-recovery-manual-auto-actions');
+      if (controls && !controls.hidden) syncManualAutoModelPicker(loadManualAutoChatJob());
     }
   }
 
@@ -2912,7 +3124,15 @@ roleStateReady = true;
       render();
       return;
     }
+    const model = existing ? existing.model || loadManualAutoChatModel() || MANUAL_AUTO_CHAT_MODEL : loadManualAutoChatModel();
+    if (!model) {
+      state.status = '请先在「当前模型」旁选择一键扣数模型。';
+      render();
+      panel?.querySelector('#mufy-recovery-manual-auto-model')?.focus();
+      return;
+    }
     if (existing?.paused) {
+      existing.model = model;
       existing.paused = false;
       existing.pauseReason = '';
       if (!saveManualAutoChatJob(existing)) return;
@@ -2926,13 +3146,14 @@ roleStateReady = true;
     const message = saveManualAutoChatMessage(state.manualAutoChatMessage);
     const delayRange = saveManualAutoChatDelayRange(state.manualAutoChatDelayMin, state.manualAutoChatDelayMax);
     if (!message) return;
-    if (!pageWindow.confirm(`将依次给 ${state.manualFavoriteChats.length} 个待聊角色发送：\n\n${message}\n\n固定模型：${MANUAL_AUTO_CHAT_MODEL.name}。\n每个角色会等待完整回复，再随机冷却 ${delayRange.min}～${delayRange.max} 秒后进入下一个。确定开始吗？`)) return;
+    if (!pageWindow.confirm(`将依次给 ${state.manualFavoriteChats.length} 个待聊角色发送：\n\n${message}\n\n模型：${model.name}。\n每个角色会等待完整回复，再随机冷却 ${delayRange.min}～${delayRange.max} 秒后进入下一个。确定开始吗？`)) return;
     const first = state.manualFavoriteChats[0];
     const job = {
       active: true,
       paused: false,
       phase: 'navigating',
       message,
+      model,
       delayMin: delayRange.min,
       delayMax: delayRange.max,
       total: state.manualFavoriteChats.length,
@@ -3606,7 +3827,7 @@ roleStateReady = true;
       : row;
   }
 
-  function compactRoleHistoryRow(row, previous = null) {
+  function compactRoleHistoryRow(row, previous = null, preferRecent = false) {
     const characterId = String(row?.characterId || '').trim();
     if (!characterId) return null;
     const now = new Date().toISOString();
@@ -3617,7 +3838,7 @@ roleStateReady = true;
     const incomingTime = Date.parse(incomingInteraction) || 0;
     const previousTime = Date.parse(previousInteraction) || 0;
     const lastInteracted = incomingTime >= previousTime ? incomingInteraction : previousInteraction;
-    const useIncomingSession = Boolean(row?.lastSessionId) && (!previous?.lastSessionId || incomingTime >= previousTime);
+    const useIncomingSession = preferRecent ? shouldUseIncomingSession(previous, row, true) : Boolean(row?.lastSessionId) && (!previous?.lastSessionId || incomingTime >= previousTime);
     return {
       characterId,
       name: name && name !== '未命名角色' ? name : (previous?.name || '未命名角色'),
@@ -3659,7 +3880,7 @@ roleStateReady = true;
     }
   }
 
-  function queueRoleHistoryPersist(rows) {
+  function queueRoleHistoryPersist(rows, preferRecent = false) {
     const scope = maskAccountScope;
     // 会话列表有时只给角色 ID；角色主页链接仍然可以永久记录。
     const incoming = rows.filter(row => row?.characterId);
@@ -3672,7 +3893,7 @@ roleStateReady = true;
         .filter(row => row?.characterId).map(row => [String(row.characterId), row]));
       incoming.forEach(row => {
         const id = String(row.characterId);
-        byId.set(id, compactRoleHistoryRow(row, byId.get(id)));
+        byId.set(id, compactRoleHistoryRow(row, byId.get(id), preferRecent));
       });
       const merged = [...byId.values()];
       const transaction = database.transaction(MASK_DATABASE_STORE, 'readwrite');
@@ -3702,29 +3923,68 @@ roleStateReady = true;
   }
 
   async function writeMaskDatabaseSnapshot(database, accountKey, snapshot, options = {}) {
-    // Safari 会较积极地自动关闭空闲事务，因此读取和写入分成两个短事务。
-    const existing = await readMaskDatabaseRecord(database, accountKey);
-    const previous = cloneValue(existing?.current || existing?.previous || snapshot);
-    if (options.deletedIds?.size) {
-      previous.library = (previous.library || []).filter(row => !options.deletedIds.has(String(row.libraryId)));
-      previous.bindings = (previous.bindings || []).filter(row => !options.deletedIds.has(String(row.libraryId || '')));
-    }
-    const record = {
-      accountKey,
-      schemaVersion: 1,
-      current: cloneValue(snapshot),
-      previous,
-      updatedAt: new Date().toISOString(),
-      migration: options.migration || existing?.migration || null
-    };
     const transaction = database.transaction(MASK_DATABASE_STORE, 'readwrite');
     const done = transactionDone(transaction);
-    transaction.objectStore(MASK_DATABASE_STORE).put(record);
-    await done;
-    const verified = await readMaskDatabaseRecord(database, accountKey);
-    if (!verified || !sameMaskDataSnapshot(verified.current, snapshot)) {
-      throw new Error('IndexedDB 保存后回读校验不一致');
-    }
+    const store = transaction.objectStore(MASK_DATABASE_STORE);
+    let verified;
+    let verificationError;
+    // 在请求回调里提交后续操作，避免 Safari 提前关闭事务。
+    const undoKey = 'mask-deleted-batches:' + accountKey;
+    const request = store.get(accountKey);
+    const undoRequest = store.get(undoKey);
+    undoRequest.onsuccess = () => {
+      try {
+        const existing = request.result;
+        if (options.expected && !sameMaskDataSnapshot(existing?.current, options.expected)) {
+          throw new Error('面具库已在其他页面更新，请刷新后重试');
+        }
+        const current = options.pruneDeletedBatches ? existing?.current || snapshot : snapshot;
+        const previous = cloneValue((options.pruneDeletedBatches ? existing?.previous : existing?.current) || existing?.previous || null);
+        if (previous && options.deletedIds?.size) {
+          previous.library = (previous.library || []).filter(row => !options.deletedIds.has(String(row.libraryId)));
+          previous.bindings = (previous.bindings || []).filter(row => !options.deletedIds.has(String(row.libraryId || '')));
+        }
+        const batches = new Map();
+        const now = Date.now();
+        const storedBatches = Array.isArray(undoRequest.result?.rows) ? undoRequest.result.rows : existing?.deletedBatches || [];
+        for (const batch of [...storedBatches, ...(options.addDeletedBatches || [])]) {
+          if (batch.expiresAt > now && batch.id !== options.restoreBatchId) batches.set(batch.id, batch);
+        }
+        const deletedBatches = [...batches.values()];
+        store.put({
+          accountKey,
+          schemaVersion: 1,
+          current: cloneValue(current),
+          previous,
+          deletedBatches,
+          updatedAt: new Date().toISOString(),
+          migration: options.migration || existing?.migration || null
+        });
+        // 独立记录与主面具快照同一事务提交。旧版回退后重写主记录也能保留撤回数据。
+        store.put({ accountKey: undoKey, rows: deletedBatches });
+        const readback = store.get(accountKey);
+        const undoReadback = store.get(undoKey);
+        undoReadback.onsuccess = () => {
+          if (!sameMaskDataSnapshot(undoReadback.result?.rows, deletedBatches)) {
+            verificationError = new Error('面具撤回记录回读校验不一致');
+            transaction.abort();
+          }
+        };
+        readback.onsuccess = () => {
+          if (!sameMaskDataSnapshot(readback.result?.current, current)
+              || !sameMaskDataSnapshot(readback.result?.deletedBatches, deletedBatches)) {
+            verificationError = new Error('IndexedDB 保存后回读校验不一致');
+            transaction.abort();
+            return;
+          }
+          verified = readback.result;
+        };
+      } catch (error) {
+        verificationError = error;
+        transaction.abort();
+      }
+    };
+    try { await done; } catch (error) { throw verificationError || error; }
     return verified;
   }
 
@@ -3808,6 +4068,7 @@ roleStateReady = true;
 
   async function initializeMaskStorageForAccount(scope = maskAccountScope) {
     const generation = ++maskStorageGeneration;
+    indexedDbDeletedMaskBatches = [];
     if (!scope) {
       maskStorageMode = 'localStorage';
       maskStorageReady = true;
@@ -3817,9 +4078,10 @@ roleStateReady = true;
     maskStorageReady = false;
     try {
       const database = await openMaskDatabase();
-      await testMaskDatabase(database);
+      await maskStorageWriteQueue;
       if (generation !== maskStorageGeneration || scope !== maskAccountScope) return;
       let record = await readMaskDatabaseRecord(database, scope);
+      if (generation !== maskStorageGeneration || scope !== maskAccountScope) return;
       if (record?.current) {
         let snapshot;
         let recoveredFromPrevious = false;
@@ -3837,11 +4099,19 @@ roleStateReady = true;
         if (generation !== maskStorageGeneration || scope !== maskAccountScope) return;
         state.library = snapshot.library;
         state.maskBindings = snapshot.bindings;
-        record = await updateMaskMigrationVerification(database, record);
+        try {
+          record = await updateMaskMigrationVerification(database, record);
+        } catch (error) {
+          appendRunLog('warn', '暂未完成旧面具存储清理，继续使用已读取的 IndexedDB 数据', error);
+        }
+        record = await migrateDeletedMaskBatches(database, scope, record);
+        if (generation !== maskStorageGeneration || scope !== maskAccountScope) return;
+        indexedDbDeletedMaskBatches = record.deletedBatches || [];
         setIndexedDbActiveMarker(scope);
         maskStorageMode = 'indexedDB';
         maskStorageReady = true;
         cleanOrphanedMaskBindings();
+        cleanExpiredDeletedMasks();
         if (recoveredFromPrevious) {
           state.status = `IndexedDB 当前记录异常，已从上一版备份恢复 ${state.library.length} 个面具。`;
         } else {
@@ -3860,12 +4130,15 @@ roleStateReady = true;
         completed: false,
         migratedAt: new Date().toISOString()
       };
-      await writeMaskDatabaseSnapshot(database, scope, snapshot, { migration });
+      record = await writeMaskDatabaseSnapshot(database, scope, snapshot, { migration });
+      record = await migrateDeletedMaskBatches(database, scope, record);
       if (generation !== maskStorageGeneration || scope !== maskAccountScope) return;
+      indexedDbDeletedMaskBatches = record.deletedBatches || [];
       removeLegacyMaskBackupKeys(sourceKeys);
       setIndexedDbActiveMarker(scope);
       maskStorageMode = 'indexedDB';
       maskStorageReady = true;
+      cleanExpiredDeletedMasks();
       appendRunLog('info', `已将 ${state.library.length} 个面具迁移到 IndexedDB，旧数据暂留到下次校验。`);
       render();
       if (state.autoSwitch) scheduleAutoMaskSwitch();
@@ -3877,18 +4150,28 @@ roleStateReady = true;
 
   function queueIndexedDbMaskPersist(reason, options = {}) {
     const scope = maskAccountScope;
+    const generation = maskStorageGeneration;
     const snapshot = maskDataSnapshot();
     maskStorageWriteQueue = maskStorageWriteQueue
       .catch(() => {})
       .then(async () => {
-        if (!scope || scope !== maskAccountScope || maskStorageMode !== 'indexedDB') return false;
+        if (!scope || scope !== maskAccountScope || generation !== maskStorageGeneration || maskStorageMode !== 'indexedDB') return false;
         const database = await openMaskDatabase();
-        await writeMaskDatabaseSnapshot(database, scope, snapshot, options);
+        const record = await writeMaskDatabaseSnapshot(database, scope, snapshot, options);
+        if (scope === maskAccountScope && generation === maskStorageGeneration) {
+          indexedDbDeletedMaskBatches = record.deletedBatches || [];
+        }
         appendRunLog('info', `${reason}已写入 IndexedDB`, { account: maskAccountLabel(), masks: snapshot.library.length, bindings: snapshot.bindings.length });
         return true;
       })
       .catch(error => {
-        if (scope === maskAccountScope) handleIndexedDbStorageFailure(`${reason}写入 IndexedDB 失败。`, error, false);
+        if (scope === maskAccountScope && generation === maskStorageGeneration) {
+          if (options.addDeletedBatches || options.restoreBatchId || options.pruneDeletedBatches) {
+            appendRunLog('error', `${reason}写入 IndexedDB 失败。`, error);
+          } else {
+            handleIndexedDbStorageFailure(`${reason}写入 IndexedDB 失败。`, error, false);
+          }
+        }
         return false;
       });
     return true;
@@ -4045,6 +4328,29 @@ roleStateReady = true;
     return `${row.characterId}|${row.lastSessionId}`;
   }
 
+  function preservePreviousRoleSession(previous, updated, archives = state.archived) {
+    const oldId = realChatSessionId(previous?.lastSessionId);
+    const newId = realChatSessionId(updated?.lastSessionId);
+    if (!oldId || !newId || oldId === newId || !previous.characterId
+        || String(previous.characterId) !== String(updated.characterId)) return false;
+    const key = archiveSessionKey({ characterId: previous.characterId, lastSessionId: oldId });
+    const existing = archives instanceof Map ? archives.get(key) : archives.find(item => archiveSessionKey(item) === key);
+    if (existing) return false;
+    const saved = {
+      ...previous,
+      lastSessionId: oldId,
+      archive: true,
+      localSessionBackup: true,
+      archiveId: '',
+      archiveRemark: '',
+      archiveCreatedAt: new Date().toISOString(),
+      archiveUpdatedAt: ''
+    };
+    if (archives instanceof Map) archives.set(key, saved);
+    else archives.unshift(saved);
+    return true;
+  }
+
   // 导出当前角色和账号历史索引；同一角色即使开过多个会话也只导出一条。
   function exportRoleRows() {
     const found = new Map();
@@ -4125,25 +4431,31 @@ roleStateReady = true;
       : (Array.isArray(body.data?.data) ? body.data.data : []);
   }
 
-  async function recoverArchivesForCharacter(character) {
-    if (!character?.characterId || state.loading || state.metadataLoading || state.archiveLoading) return;
+  async function recoverArchivesForCharacter(character, refresh = false) {
+    if (!character?.characterId) return;
     const characterId = String(character.characterId);
-    if (state.archiveCheckedCharacterIds.has(characterId)) {
+    const hasSaved = state.archived.some(row => String(row.characterId) === characterId);
+    if (!refresh && (hasSaved || state.archiveCheckedCharacterIds.has(characterId))) {
       if (state.archiveOpenCharacterIds.has(characterId)) state.archiveOpenCharacterIds.delete(characterId);
       else state.archiveOpenCharacterIds.add(characterId);
       render();
       return;
     }
+    if (state.loading || state.metadataLoading || state.archiveLoading) return;
+    scanStoredAuthorization();
+    const scope = maskAccountScope;
     state.archiveLoading = true;
     state.status = `正在查询“${character.name}”的归档旧档……`;
     render();
     try {
-      const found = new Map(state.archived
-        .filter(row => String(row.characterId) !== characterId)
-        .map(row => [archiveSessionKey(row), row]));
       const rows = await requestArchives(characterId);
+      if (scope !== maskAccountScope) return;
+      const found = new Map(state.archived.map(row => [archiveSessionKey(row), row]));
       rows.map(row => normalizeArchive(row, character)).filter(Boolean)
-        .forEach(row => found.set(archiveSessionKey(row), row));
+        .forEach(row => {
+          const key = archiveSessionKey(row);
+          found.set(key, { ...found.get(key), ...row, localSessionBackup: Boolean(found.get(key)?.localSessionBackup) });
+        });
       state.archived = [...found.values()].sort((a, b) =>
         new Date(b.archiveUpdatedAt || b.archiveCreatedAt) - new Date(a.archiveUpdatedAt || a.archiveCreatedAt));
       state.archiveCheckedCharacterIds.add(characterId);
@@ -4151,9 +4463,9 @@ roleStateReady = true;
       saveRoleCache();
       state.status = rows.length
         ? `“${character.name}”找到 ${rows.length} 条归档旧档。`
-        : `“${character.name}”没有找到归档旧档。`;
+        : `“${character.name}”的网站未返回旧档，本地已存链接仍保留。`;
     } catch (error) {
-      state.status = `查询“${character.name}”的归档失败：${explainFailure(error)}`;
+      if (scope === maskAccountScope) state.status = `查询“${character.name}”的归档失败：${explainFailure(error)}。本地已存链接仍保留。`;
     } finally {
       state.archiveLoading = false;
       render();
@@ -4303,6 +4615,15 @@ roleStateReady = true;
   function authorLabel(row) {
     if (!row.authorName && !row.authorId && row.availability === '角色已删除') return '角色已删除，无法读取作者';
     return row.authorName || (row.authorId ? `作者 ID ${row.authorId}（接口未返回作者名称）` : '未知作者（接口未返回作者信息）');
+  }
+
+  function shouldUseIncomingSession(existing, incoming, preferRecent = false) {
+    if (!realChatSessionId(incoming?.lastSessionId) || incoming?.archive) return false;
+    if (!realChatSessionId(existing?.lastSessionId)) return true;
+    const oldTime = existing.interactionTimeVerified === true ? Date.parse(existing.lastInteracted) || 0 : 0;
+    const newTime = incoming.interactionTimeVerified === true ? Date.parse(incoming.lastInteracted) || 0 : 0;
+    if (oldTime && newTime) return newTime > oldTime || (preferRecent && newTime === oldTime);
+    return preferRecent || (newTime > oldTime);
   }
 
   function mergeRole(existing, incoming) {
@@ -4499,10 +4820,37 @@ roleStateReady = true;
     else localStorage.removeItem(key);
   }
 
+  async function migrateDeletedMaskBatches(database, scope, record) {
+    const key = accountStorageKey(MASK_DELETED_BATCHES_KEY, scope);
+    try {
+      const sidecar = await readMaskDatabaseRecord(database, 'mask-deleted-batches:' + scope);
+      const needsMirror = Array.isArray(sidecar?.rows)
+        ? !sameMaskDataSnapshot(sidecar.rows, record.deletedBatches || [])
+        : Boolean(record.deletedBatches?.length);
+      const legacy = readDeletedMaskBatches(key);
+      const active = legacy.filter(row => row.expiresAt > Date.now());
+      if (active.length || needsMirror) {
+        record = await writeMaskDatabaseSnapshot(database, scope, record.current, { addDeletedBatches: active });
+      }
+      if (legacy.length) localStorage.removeItem(key);
+    } catch (error) {
+      appendRunLog('warn', '旧面具撤回记录暂未迁移，已保留原记录', error);
+    }
+    return record;
+  }
+
   function cleanExpiredDeletedMasks() {
     clearTimeout(maskDeletedCleanupTimer);
     const now = Date.now();
     let next = Infinity;
+    if (maskStorageMode === 'indexedDB') {
+      const active = indexedDbDeletedMaskBatches.filter(row => row.expiresAt > now);
+      if (active.length !== indexedDbDeletedMaskBatches.length) {
+        indexedDbDeletedMaskBatches = active;
+        queueIndexedDbMaskPersist('清理过期面具撤回记录', { pruneDeletedBatches: true });
+      }
+      for (const row of active) next = Math.min(next, row.expiresAt);
+    }
     try {
       const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
       for (const key of keys) {
@@ -4527,14 +4875,16 @@ roleStateReady = true;
 
   function latestDeletedMaskBatch() {
     try {
-      return readDeletedMaskBatches(accountStorageKey(MASK_DELETED_BATCHES_KEY))
-        .filter(row => row.expiresAt > Date.now()).at(-1) || null;
+      const batches = maskStorageMode === 'indexedDB'
+        ? indexedDbDeletedMaskBatches
+        : readDeletedMaskBatches(accountStorageKey(MASK_DELETED_BATCHES_KEY));
+      return batches.filter(row => row.expiresAt > Date.now()).at(-1) || null;
     } catch (_) { return null; }
   }
 
-  async function persistDeletedMaskChange(reason, deletedIds) {
+  async function persistDeletedMaskChange(reason, options) {
     if (maskStorageMode === 'indexedDB') {
-      queueIndexedDbMaskPersist(reason, { deletedIds });
+      queueIndexedDbMaskPersist(reason, options);
       return await maskStorageWriteQueue;
     }
     return persistMaskLibrary() && persistMaskBindings();
@@ -4546,26 +4896,44 @@ roleStateReady = true;
     const snapshot = maskDataSnapshot(targets, state.maskBindings.filter(row => ids.has(String(row.libraryId || ''))));
     const now = Date.now();
     const batch = { ...snapshot, id: makeLibraryId(), expiresAt: now + MASK_DELETE_UNDO_MS };
-    try {
-      const batches = readDeletedMaskBatches(key).filter(row => row.expiresAt > now);
-      writeDeletedMaskBatches(key, [...batches, batch]);
-    } catch (error) {
-      throw new Error(`无法保存 24 小时撤回记录，未删除面具：${explainFailure(error)}`);
+    const inDatabase = maskStorageMode === 'indexedDB';
+    if (!inDatabase) {
+      try {
+        const batches = readDeletedMaskBatches(key).filter(row => row.expiresAt > now);
+        writeDeletedMaskBatches(key, [...batches, batch]);
+      } catch (error) {
+        throw new Error(`无法保存 24 小时撤回记录，未删除面具：${explainFailure(error)}`);
+      }
     }
-    cleanExpiredDeletedMasks();
+    const generation = maskStorageGeneration;
+    const previousLibrary = state.library;
+    const previousBindings = state.maskBindings;
+    state.library = state.library.filter(row => !ids.has(String(row.libraryId)));
+    state.maskBindings = state.maskBindings.filter(row => !ids.has(String(row.libraryId || '')));
+    const saved = await persistDeletedMaskChange('删除本地面具备份', {
+      deletedIds: ids, addDeletedBatches: [batch], expected: maskDataSnapshot(previousLibrary, previousBindings)
+    });
+    if (generation !== maskStorageGeneration) return;
+    if (!saved) {
+      if (inDatabase) {
+        state.library = previousLibrary;
+        state.maskBindings = previousBindings;
+      }
+      throw new Error('未能保存面具删除结果，请重试或查看运行日志');
+    }
     state.undoLibrary = null;
     state.undoBindings = null;
     state.undoLabel = '';
     state.undoSite = null;
-    state.library = state.library.filter(row => !ids.has(String(row.libraryId)));
-    state.maskBindings = state.maskBindings.filter(row => !ids.has(String(row.libraryId || '')));
-    if (!await persistDeletedMaskChange('删除本地面具备份', ids)) {
-      throw new Error('未能完整保存面具删除结果，24 小时撤回记录已保留');
-    }
+    cleanExpiredDeletedMasks();
   }
 
   async function restoreDeletedMaskBatch(batch) {
     const key = accountStorageKey(MASK_DELETED_BATCHES_KEY);
+    const generation = maskStorageGeneration;
+    const inDatabase = maskStorageMode === 'indexedDB';
+    const previousLibrary = state.library;
+    const previousBindings = state.maskBindings;
     const existingIds = new Set(state.library.map(row => String(row.libraryId)));
     const library = batch.library.filter(row => !existingIds.has(String(row.libraryId)));
     const occupiedCharacters = new Set(state.maskBindings.map(row => String(row.characterId)));
@@ -4576,8 +4944,18 @@ roleStateReady = true;
     try {
       state.library = [...state.library, ...library];
       state.maskBindings = [...state.maskBindings, ...bindings];
-      if (!await persistDeletedMaskChange('撤回本地面具删除')) throw new Error('恢复结果未能保存');
-      writeDeletedMaskBatches(key, readDeletedMaskBatches(key).filter(row => row.id !== batch.id));
+      const saved = await persistDeletedMaskChange('撤回本地面具删除', {
+        restoreBatchId: batch.id, expected: maskDataSnapshot(previousLibrary, previousBindings)
+      });
+      if (generation !== maskStorageGeneration) return;
+      if (!saved) {
+        if (inDatabase) {
+          state.library = previousLibrary;
+          state.maskBindings = previousBindings;
+        }
+        throw new Error('恢复结果未能保存');
+      }
+      if (!inDatabase) writeDeletedMaskBatches(key, readDeletedMaskBatches(key).filter(row => row.id !== batch.id));
       cleanExpiredDeletedMasks();
       state.status = `已撤回删除：恢复 ${library.length} 个本地面具备份、${bindings.length} 条绑定。`;
     } catch (error) {
@@ -5655,8 +6033,8 @@ roleStateReady = true;
 
   function characterMaskLabel(character) {
     const local = localBindingForCharacter(character?.characterId);
-    if (local) return `自动面具：${maskBindingLabel(resolveLocalBinding(local))}`;
-    return '未绑定脚本面具';
+    if (local) return `已绑定面具：${maskBindingLabel(resolveLocalBinding(local))}`;
+    return '未绑定面具';
   }
 
   function boundCharacterNames(mask) {
@@ -5960,7 +6338,7 @@ roleStateReady = true;
     if (!options.confirmed && !confirm(`确定把面具“${targetName}”绑定到角色“${character.name}”吗？\n\n${oldLocalText}\n\n切换到这个角色时，脚本会自动准备并使用这份面具。`)) return;
     const conflicts = collectBindingConflicts(character, mask);
     if (conflicts.conflicts.length) {
-      const message = `检测到该角色已有脚本面具绑定：\n\n${conflicts.conflicts.join('\n')}\n\n确定：替换原脚本绑定\n取消：保留原绑定，本次不绑定`;
+      const message = `检测到该角色已绑定面具：\n\n${conflicts.conflicts.join('\n')}\n\n确定：替换原绑定\n取消：保留原绑定，本次不绑定`;
       if (!confirm(message)) {
         state.status = '已取消绑定，原有绑定保持不变。';
         render();
@@ -6495,6 +6873,96 @@ roleStateReady = true;
     state.chattedNotFavorite = state.chattedNotFavorite.map(replace);
     state.favoriteOnly = state.favoriteOnly.map(replace);
     saveRoleCache();
+  }
+
+  async function findLatestRoleSession(characterId, scope) {
+    const seen = new Set();
+    let parameter = 'pageNum';
+    let emptyPages = 0;
+    for (let pageNumber = 1; pageNumber <= 500; pageNumber++) {
+      if (scope !== maskAccountScope) throw new Error('查询期间账号已切换');
+      if (state.rolePauseRequested) throw new Error('已停止单个角色更新');
+      state.status = `正在查找最新会话，第 ${pageNumber} 页…`;
+      render();
+      let data = await requestPage(pageNumber, false, parameter);
+      let rows = extractCharacterRows(data).map(normalize).filter(row => row.characterId);
+      let signature = rows.map(row => `${row.characterId}|${row.lastSessionId}`).join(',');
+      if (signature && seen.has(signature) && parameter === 'pageNum') {
+        parameter = 'page';
+        data = await requestPage(pageNumber, false, parameter);
+        rows = extractCharacterRows(data).map(normalize).filter(row => row.characterId);
+        signature = rows.map(row => `${row.characterId}|${row.lastSessionId}`).join(',');
+      }
+      if (scope !== maskAccountScope || state.rolePauseRequested) throw new Error('已停止单个角色更新');
+      if (signature && seen.has(signature)) throw new Error('会话列表分页重复，未能确认最新会话');
+      const matches = rows.filter(row => String(row.characterId) === characterId && realChatSessionId(row.lastSessionId));
+      if (matches.length) return matches.reduce((latest, row) => shouldUseIncomingSession(latest, row) ? row : latest);
+      if (signature) seen.add(signature);
+      if (!pageHasMore(data, rows, 20, pageNumber)) return null;
+      emptyPages = rows.length ? 0 : emptyPages + 1;
+      if (emptyPages >= 3) throw new Error('连续空页，未能确认最新会话');
+      await wait(ROLE_REQUEST_INTERVAL_MS);
+    }
+    return null;
+  }
+
+  async function refreshSingleRoleSession(row) {
+    if (state.roleLoading || state.metadataLoading || state.loading || loadManualAutoChatJob()) {
+      showRecoveryNotice('请先停止正在运行的读取或扣数任务。', 'warn');
+      return;
+    }
+    scanStoredAuthorization();
+    const scope = maskAccountScope;
+    if (!scope) {
+      showRecoveryNotice('请先等 Mufy 完成登录识别。', 'warn');
+      return;
+    }
+    const id = String(row.characterId);
+    state.roleLoading = true;
+    state.rolePauseRequested = false;
+    try {
+      const fresh = await findLatestRoleSession(id, scope);
+      if (scope !== maskAccountScope) return;
+      if (!fresh) {
+        state.status = `未在网站近期会话列表找到“${row.name}”，仍保留原链接。`;
+        return;
+      }
+      const current = state.chatted.find(item => String(item.characterId) === id) || row;
+      const updated = mergeRole(current, fresh);
+      if (shouldUseIncomingSession(current, fresh, true)) {
+        updated.lastSessionId = fresh.lastSessionId;
+        if (fresh.interactionTimeVerified) updated.lastInteracted = fresh.lastInteracted;
+      }
+      if (state.sessionlessRoleIds?.delete(id)) saveSessionlessRoleIds();
+      preservePreviousRoleSession(current, updated);
+      preservePreviousRoleSession(row, updated);
+      preservePreviousRoleSession(state.roleHistory.find(item => String(item.characterId) === id), updated);
+      const replace = source => source.map(item => String(item.characterId) === id ? updated : item);
+      if (state.chatted.some(item => String(item.characterId) === id)) state.chatted = replace(state.chatted);
+      else state.chatted.unshift(updated);
+      state.chattedNotFavorite = state.chatted.filter(item => item.favoriteKnown && !item.isFavorite);
+      state.favoriteOnly = state.favoriteOnly.filter(item => String(item.characterId) !== id);
+      state.lastRoleReadIds?.add(id);
+      saveRoleCache();
+      const historySaved = await queueRoleHistoryPersist([updated], true);
+      if (maskAccountScope !== scope) return;
+      const context = roleCacheContext;
+      for (let i = 0; i < 80 && context?.running && maskAccountScope === scope; i++) await wait(100);
+      if (maskAccountScope !== scope) return;
+      const stored = context?.scope === scope && !context.pending
+        ? await readMaskDatabaseRecord(await openMaskDatabase(), ROLE_CACHE_RECORD_PREFIX + scope) : null;
+      if (maskAccountScope !== scope) return;
+      const previousLinks = [current, row].filter(item => realChatSessionId(item?.lastSessionId) && item.lastSessionId !== updated.lastSessionId);
+      const cacheSaved = Boolean(stored?.snapshot?.chatted?.some(item => String(item.characterId) === id && item.lastSessionId === updated.lastSessionId)
+        && previousLinks.every(item => stored?.snapshot?.archived?.some(saved => archiveSessionKey(saved) === archiveSessionKey(item))));
+      state.status = `“${updated.name}”${current.lastSessionId === updated.lastSessionId ? '已是最新会话' : '会话链接已更新'}。${historySaved && cacheSaved ? '已保存到本地。' : '本地保存未确认，请查看日志。'}`;
+    } catch (error) {
+      if (scope === maskAccountScope) state.status = `更新角色会话失败：${explainFailure(error)}`;
+    } finally {
+      state.roleLoading = false;
+      state.rolePauseRequested = false;
+      render();
+    }
   }
 
   function scopeRoleRows(rows) {
@@ -10538,11 +11006,25 @@ roleStateReady = true;
     return `${esc(source.slice(0, index))}<mark>${esc(source.slice(index, index + needle.length))}</mark>${esc(source.slice(index + needle.length))}`;
   }
 
+  function roleArchiveLinks(characterId) {
+    const id = String(characterId);
+    if (!state.archiveOpenCharacterIds.has(id)) return '';
+    const rows = state.archived.filter(item => String(item.characterId) === id);
+    return `<div class="mufy-recovery-archives">${rows.map((item, index) => {
+      const title = item.localSessionBackup && !item.archiveId ? '本地旧档' : '旧档';
+      const date = item.archiveUpdatedAt || item.archiveCreatedAt;
+      return `<a href="${esc(sessionUrl(item, true))}" target="_blank" rel="noreferrer">${title} ${index + 1}${item.archiveRemark ? ` · ${esc(item.archiveRemark)}` : ''}${date ? ` · ${esc(new Date(date).toLocaleString('zh-CN'))}` : ''}</a>`;
+    }).join('') || '<span>没有找到归档旧档</span>'}${!state.archiveCheckedCharacterIds.has(id)
+      ? `<button data-action="refresh-archives" data-character-id="${esc(id)}" ${state.archiveLoading ? 'disabled' : ''}>查询网站旧档</button>` : ''}</div>`;
+  }
+
   function roleCard(row, index) {
     const binding = `<span class="mufy-recovery-mask-binding-info">${esc(characterMaskLabel(row))}</span>`;
     const hasLocalBinding = Boolean(localBindingForCharacter(row.characterId));
     const manualDoneButton = state.active === 'manualFavoriteChats' ? `<button data-action="manual-chat-done" data-character-id="${esc(row.characterId)}">已完成</button>` : '';
-    const roleActions = `${manualDoneButton}<button data-action="bind-role-mask" data-index="${index}" data-character-id="${esc(row.characterId)}">${hasLocalBinding ? '更换自动面具' : '绑定自动面具'}</button>${hasLocalBinding ? `<button data-action="unbind-role-mask" data-index="${index}" data-character-id="${esc(row.characterId)}">取消自动绑定</button>` : ''}`;
+    const refreshButton = !row.archive && state.active !== 'chatMatches' && state.active !== 'manualFavoriteChats'
+      ? `<button data-action="refresh-role-session" data-character-id="${esc(row.characterId)}" ${state.roleLoading ? 'disabled' : ''}>更新会话</button>` : '';
+    const roleActions = `${refreshButton}${manualDoneButton}<button data-action="bind-role-mask" data-index="${index}" data-character-id="${esc(row.characterId)}">${hasLocalBinding ? '更换面具' : '绑定面具'}</button>${hasLocalBinding ? `<button data-action="unbind-role-mask" data-index="${index}" data-character-id="${esc(row.characterId)}">解绑</button>` : ''}`;
     const favoritePending = state.favoritePendingIds.has(String(row.characterId));
     const queueSelection = state.oldFavoritesManaging && state.section === 'roles' && state.active === 'favoriteOnly' && row.favoriteKnown === true && row.isFavorite
       ? `<input type="checkbox" data-queue-old-favorite="${esc(row.characterId)}" aria-label="选择${esc(row.name || '角色')}加入待聊" ${state.selectedFavoriteOnlyForChat.has(String(row.characterId)) ? 'checked' : ''}> `
@@ -10553,12 +11035,10 @@ roleStateReady = true;
     const favoriteIcon = favoritePending ? '…' : favoriteUnknown ? '—' : (row.isFavorite ? '★' : '☆');
     const archiveRows = state.archived.filter(item => String(item.characterId) === String(row.characterId));
     const archiveOpen = state.archiveOpenCharacterIds.has(String(row.characterId));
-    const archiveButton = row.archive ? '' : `<button class="mufy-recovery-archive-button" data-action="archive-role" data-character-id="${esc(row.characterId)}" title="查询这个角色的归档旧档" ${state.archiveLoading ? 'disabled' : ''}>旧档${archiveRows.length ? ` (${archiveRows.length})` : ''}</button>`;
+    const archiveButton = row.archive ? '' : `<button class="mufy-recovery-archive-button" data-action="archive-role" data-character-id="${esc(row.characterId)}" title="查看本地和网站旧档" ${state.archiveLoading && !archiveRows.length ? 'disabled' : ''}>旧档${archiveRows.length ? ` (${archiveRows.length})` : ''}</button>`;
     const favoriteButton = `<button class="mufy-recovery-favorite-button ${row.isFavorite ? 'is-favorite' : ''}${favoritePending ? ' is-pending' : ''}" data-action="${favoriteAction}" data-index="${index}" data-character-id="${esc(row.characterId)}" title="${favoriteTitle}" aria-label="${favoriteTitle}" ${state.favoriteRunning || state.shareRecoveryLoading || favoritePending || favoriteUnknown ? 'disabled' : ''}>${favoriteIcon}</button>`;
     const rowTools = `<span class="mufy-recovery-role-tools">${archiveButton}${favoriteButton}</span>`;
-    const archiveList = archiveOpen && !row.archive
-      ? `<div class="mufy-recovery-archives">${archiveRows.map((item, archiveIndex) => `<a href="${esc(sessionUrl(item))}" target="_blank" rel="noreferrer">旧档 ${archiveIndex + 1}${item.archiveRemark ? ` · ${esc(item.archiveRemark)}` : ''}${item.archiveUpdatedAt || item.archiveCreatedAt ? ` · ${esc(new Date(item.archiveUpdatedAt || item.archiveCreatedAt).toLocaleString('zh-CN'))}` : ''}</a>`).join('') || '<span>没有找到归档旧档</span>'}</div>`
-      : '';
+    const archiveList = !row.archive ? roleArchiveLinks(row.characterId) : '';
     if (state.active === 'chatMatches') {
       const time = row.chatMatchTime ? new Date(row.chatMatchTime).toLocaleString('zh-CN') : '';
       return `<article class="mufy-chat-hit">
@@ -10590,11 +11070,13 @@ roleStateReady = true;
 
   function roleHistoryCard(row, index) {
     const shareCode = shareCodeCache.get(String(row.characterId)) || '';
+    const archiveCount = state.archived.filter(item => String(item.characterId) === String(row.characterId)).length;
     return `<div class="mufy-recovery-row"><div class="mufy-recovery-info">
-      <div class="mufy-recovery-row-title"><b>${index + 1}. ${esc(row.name || '未命名角色')}</b></div>
+      <div class="mufy-recovery-row-title"><b>${index + 1}. ${esc(row.name || '未命名角色')}</b>${archiveCount ? `<button class="mufy-recovery-archive-button" data-action="archive-role" data-character-id="${esc(row.characterId)}">旧档 (${archiveCount})</button>` : ''}</div>
       <div class="mufy-recovery-muted">${esc(row.authorName || '作者未知')} · ${esc(row.characterId)}</div>
       ${roleTagButtons(row)}
-      <div class="mufy-recovery-row-actions"><a href="${esc(roleUrl(row.characterId))}" rel="noreferrer">打开角色</a>${row.lastSessionId ? `<a href="${esc(sessionUrl(row))}" rel="noreferrer">打开记录的会话</a>` : ''}${shareCode ? `<a href="${esc(shareUrlFromCode(shareCode))}" rel="noreferrer">打开分享链接</a>` : ''}</div>
+      ${roleArchiveLinks(row.characterId)}
+      <div class="mufy-recovery-row-actions"><a href="${esc(roleUrl(row.characterId))}" rel="noreferrer">打开角色</a>${row.lastSessionId ? `<a href="${esc(sessionUrl(row))}" rel="noreferrer">打开记录的会话</a>` : ''}<button data-action="refresh-role-session" data-character-id="${esc(row.characterId)}" ${state.roleLoading ? 'disabled' : ''}>更新会话</button>${shareCode ? `<a href="${esc(shareUrlFromCode(shareCode))}" rel="noreferrer">打开分享链接</a>` : ''}</div>
     </div></div>`;
   }
 
@@ -10881,24 +11363,48 @@ roleStateReady = true;
     const preview = modal.querySelector('#mufy-recovery-quote-preview');
     const style = effectiveQuoteStyle();
     const book = style.theme === 'book';
-    preview.className = `mufy-quote-preview theme-${esc(style.theme)} ${quotePreviewFlipped ? 'is-flipped' : ''}`;
-    preview.style.setProperty('--quote-bg', style.background);
-    preview.style.setProperty('--quote-color', style.textColor);
-    preview.style.setProperty('--quote-accent', style.accent);
-    preview.style.setProperty('--quote-size', `${style.fontSize}px`);
-    preview.style.setProperty('--quote-font', style.fontFamily === 'sans' ? 'system-ui,sans-serif' : style.fontFamily === 'mono' ? 'ui-monospace,monospace' : 'Georgia,"Noto Serif SC",serif');
-    preview.style.setProperty('--quote-align', style.align);
-    const quoteBack = book && card
-      ? `<div class="mufy-quote-book-kicker">摘录</div><div class="mufy-quote-preview-text">${bookQuoteParagraphs(card.text).map(paragraph => `<p>${esc(paragraph)}</p>`).join('')}</div>${style.showRole ? `<div class="mufy-quote-book-byline">${esc(card.characterName)}</div>` : ''}`
-      : card ? `${style.showRole ? `<div class="mufy-quote-preview-role">${card.avatarUrl ? `<img src="${esc(card.avatarUrl)}" alt="">` : ''}<span>${esc(card.characterName)}</span></div>` : ''}<div class="mufy-quote-preview-text">${esc(card.text)}</div><div class="mufy-quote-preview-mark">MUFY · 摘录</div>` : '';
+    const minimal = Boolean(minimalQuoteTheme(style.theme));
+    const fontStatus = modal.querySelector('#mufy-recovery-quote-font-status');
+    fontStatus.hidden = style.fontFamily !== 'pixel';
+    if (style.fontFamily === 'pixel' && styling) {
+      fontStatus.textContent = '正在加载中文点阵字体…';
+      void ensureQuotePixelFont().then(ok => {
+        if (effectiveQuoteStyle().fontFamily === 'pixel') fontStatus.textContent = ok
+          ? '已加载中文像素字体（推荐 24px）' : '像素字体加载失败，请检查网络后重新选择';
+      });
+    }
+    const custom = style.theme === 'custom';
+    const customControls = modal.querySelector('#mufy-recovery-quote-custom-controls');
+    customControls.hidden = !custom;
+    if (custom && maskAccountScope && quoteBackgroundScope !== maskAccountScope) {
+      const scope = maskAccountScope;
+      void loadQuoteBackground().then(() => {
+        if (maskAccountScope === scope && quoteBackgroundScope === scope && effectiveQuoteStyle().theme === 'custom') renderQuoteLibraryModal();
+      });
+    }
+    modal.querySelector('#mufy-recovery-quote-background-clear').disabled = !quoteCustomBackground || quoteBackgroundScope !== maskAccountScope;
+    preview.className = `mufy-quote-preview theme-${esc(style.theme)} ${minimal ? 'quote-minimal' : ''} ${quotePreviewFlipped ? 'is-flipped' : ''}`;
+    applyQuoteStyleVariables(preview, style);
+    const sample = modal.querySelector('#mufy-recovery-quote-style-sample');
+    sample.hidden = !card;
+    if (card && styling) {
+      sample.className = `quote-minimal theme-${style.theme}`;
+      applyQuoteStyleVariables(sample, style);
+      const chars = Array.from(card.text.trim());
+      sample.innerHTML = minimalQuoteBack(card, style, chars.length > 100 ? chars.slice(0, 100).join('') + '…' : chars.join(''));
+    }
+    const quoteBack = minimal && card ? minimalQuoteBack(card, style) : book && card
+      ? `<div class="mufy-quote-book-kicker">摘录</div>${quoteBody(card.text, style)}${style.showRole ? `<div class="mufy-quote-book-byline">${esc(card.characterName)}</div>` : ''}`
+      : card ? `${style.showRole ? `<div class="mufy-quote-preview-role">${card.avatarUrl ? `<img src="${esc(card.avatarUrl)}" alt="">` : ''}<span>${esc(card.characterName)}</span></div>` : ''}${quoteBody(card.text, style)}<div class="mufy-quote-preview-mark">MUFY · 摘录</div>` : '';
     preview.innerHTML = card ? `<div class="mufy-quote-card-inner"><div class="mufy-quote-card-face mufy-quote-card-image">${card.avatarUrl ? `<img src="${esc(card.avatarUrl)}" alt="${esc(card.characterName)}">` : '<div class="mufy-quote-card-image-fallback">✦</div>'}<div class="mufy-quote-card-image-shade"></div><strong>${esc(card.characterName)}</strong><small>点击翻转查看摘录</small></div><div class="mufy-quote-card-face mufy-quote-card-content">${quoteBack}</div></div>` : '';
     preview.setAttribute('aria-label', quotePreviewFlipped ? '翻到角色图面' : '翻到摘录面');
     modal.querySelectorAll('[data-quote-style]').forEach(control => {
       const key = control.dataset.quoteStyle;
-      control.disabled = book && ['background', 'textColor', 'accent', 'fontFamily', 'align'].includes(key);
+      control.disabled = (book && ['background', 'textColor', 'accent'].includes(key))
+        || (key === 'align' && ['indent', 'newspaper', 'verse'].includes(quoteLayout(style)));
       control.closest('label').hidden = control.disabled;
       if (control.type === 'checkbox') control.checked = Boolean(style[key]);
-      else control.value = String(style[key] ?? '');
+      else control.value = String(style[key] ?? ({ lineHeight: 1.7, padding: 10, imageOpacity: 25, vertical: 'top' }[key] ?? ''));
     });
     modal.querySelector('#mufy-recovery-quote-delete').disabled = !card;
     modal.querySelector('#mufy-recovery-quote-source').disabled = !card;
@@ -10995,6 +11501,63 @@ roleStateReady = true;
     return lines;
   }
 
+  function drawMinimalQuoteDecoration(ctx, style, height) {
+    ctx.fillStyle = style.accent;
+    switch (style.theme) {
+      case 'linen': ctx.fillRect(90, 91, 94, 3); break;
+      case 'mist': ctx.fillRect(55, 92, 5, height - 184); break;
+      case 'graphite': ctx.fillRect(427, 91, 46, 3); break;
+      case 'porcelain': ctx.fillRect(778, height - 120, 32, 32); break;
+      case 'moon':
+        ctx.beginPath();
+        ctx.arc(934, -68, 466, Math.PI * 0.5, Math.PI);
+        ctx.strokeStyle = style.accent;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        break;
+      case 'moss': ctx.fillRect(0, 0, 34, height); break;
+      case 'berry': ctx.fillRect(397, 50, 106, 24); break;
+      case 'silver':
+        ctx.strokeStyle = style.accent;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(60, 68, 780, height - 136);
+        break;
+      case 'typewriter':
+        ctx.strokeStyle = style.accent;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 7]);
+        ctx.strokeRect(62, 64, 776, height - 128);
+        ctx.setLineDash([]);
+        break;
+      case 'terminal':
+        ctx.save();
+        ctx.globalAlpha = 0.08;
+        for (let y = 0; y < height; y += 8) ctx.fillRect(0, y, 900, 1);
+        ctx.restore();
+        ctx.fillRect(90, 91, 22, 6);
+        ctx.fillRect(118, 91, 6, 6);
+        ctx.fillRect(130, 91, 6, 6);
+        break;
+    }
+  }
+
+  function quoteLayoutLines(ctx, text, width, layout) {
+    if (['indent', 'newspaper', 'airy'].includes(layout)) {
+      return bookQuoteParagraphs(text).flatMap((paragraph, index) => [
+        ...(index && layout !== 'newspaper' ? [''] : []),
+        ...canvasQuoteLines(ctx, layout === 'airy' ? paragraph : `　　${paragraph}`, width)
+      ]);
+    }
+    return text.replace(/\r\n?/g, '\n').split('\n')
+      .flatMap(line => line ? canvasQuoteLines(ctx, line, width) : ['']);
+  }
+
+  function drawQuotePageColumn(ctx, lines, left, width, y, leading, align) {
+    ctx.textAlign = align === 'center' || align === 'right' ? align : 'left';
+    const x = left + (ctx.textAlign === 'center' ? width / 2 : ctx.textAlign === 'right' ? width : 0);
+    lines.forEach((line, index) => ctx.fillText(line, x, y + index * leading, width));
+  }
+
   async function exportSelectedQuoteImage() {
     const card = selectedQuoteCard();
     if (!card) return;
@@ -11013,75 +11576,139 @@ roleStateReady = true;
     canvas.width = 900;
     canvas.height = 1400;
     const ctx = canvas.getContext('2d');
-    const book = back && style.theme === 'book';
-    const bookFont = Math.max(30, Number(style.fontSize || 18) * 2.4);
-    const bookTypeface = '"Noto Serif SC", "Songti SC", SimSun, serif';
-    let bookLines = [];
-    if (book) {
-      ctx.font = `${bookFont}px ${bookTypeface}`;
-      bookLines = bookQuoteParagraphs(card.text).flatMap((paragraph, index) =>
-        [...(index ? [''] : []), ...canvasQuoteLines(ctx, `　　${paragraph}`, 700)]);
+    if (back && style.fontFamily === 'pixel' && !await ensureQuotePixelFont()) throw new Error('中文像素字体尚未加载，请重新选择后导出');
+    const custom = back && style.theme === 'custom';
+    const customImage = custom ? await loadCanvasImage(await loadQuoteBackground()) : null;
+    const layout = quoteLayout(style);
+    const book = back && style.theme === 'book' && layout === 'auto';
+    const minimal = Boolean(minimalQuoteTheme(style.theme));
+    const composed = back && (minimal || layout !== 'auto');
+    const classic = back && !composed && !book;
+    const twoColumns = back && layout === 'newspaper';
+    const fontSize = Math.min(28, Math.max(12, Number(style.fontSize) || 18));
+    const bodyFont = Math.max(29, fontSize * (twoColumns ? 1.8 : 2.4));
+    const typeface = quoteTypeface(style);
+    const fontWeight = quoteFontWeight(style);
+    const leading = bodyFont * (custom ? Math.min(2.4, Math.max(1.2, Number(style.lineHeight) || 1.7))
+      : layout === 'airy' || layout === 'verse' ? 1.9 : classic ? 1.65 : 1.7);
+    const margin = custom ? Math.round(900 * Math.min(20, Math.max(6, Number(style.padding) || 10)) / 100)
+      : classic || book ? 100 : 90;
+    const contentWidth = 900 - margin * 2;
+    const columnWidth = twoColumns ? Math.floor((contentWidth - 46) / 2) : contentWidth;
+    let lines = [];
+    if (back) {
+      ctx.font = `${fontWeight} ${bodyFont}px ${typeface}`;
+      lines = quoteLayoutLines(ctx, card.text, columnWidth, book ? 'indent' : layout);
     }
-    const pageLineCount = Math.floor(1050 / (bookFont * 1.7));
-    const pageCount = book ? Math.max(1, Math.ceil(bookLines.length / pageLineCount)) : 1;
+    const rowCount = twoColumns ? Math.ceil(lines.length / 2) : lines.length;
+    const textHeight = Math.max(0, rowCount - 1) * leading;
+    const firstBaseline = book ? 235 : classic ? 190 : 162;
+    const height = back ? Math.max(1400, Math.ceil(firstBaseline + textHeight + 180)) : 1400;
+    // 极长的摘录整体降低分辨率，保留一张完整长图，避免手机 Canvas 尺寸超限。
+    const scale = Math.min(1, 16384 / height, Math.sqrt(14000000 / (900 * height)));
+    canvas.width = Math.max(1, Math.floor(900 * scale));
+    canvas.height = Math.max(1, Math.floor(height * scale));
+    ctx.scale(canvas.width / 900, canvas.height / height);
     const safeName = String(card.characterName || '角色').replace(/[\\/:*?"<>|]+/g, '_');
-    for (let page = 0; page < pageCount; page += 1) {
-      ctx.fillStyle = style.background;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      if (!back) {
-        const image = await loadCanvasImage(card.avatarUrl);
-        if (image) {
-          const scale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
-          const width = image.naturalWidth * scale;
-          const height = image.naturalHeight * scale;
-          ctx.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
-        }
-        const gradient = ctx.createLinearGradient(0, 650, 0, 1400);
-        gradient.addColorStop(0, 'rgba(0,0,0,0)'); gradient.addColorStop(1, 'rgba(0,0,0,.82)');
-        ctx.fillStyle = gradient; ctx.fillRect(0, 0, 900, 1400);
-        ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = '700 66px Georgia,serif';
-        ctx.fillText(card.characterName, 450, 1240);
-        ctx.font = '30px system-ui'; ctx.fillStyle = '#ffffffcc'; ctx.fillText('MUFY · 角色摘录牌', 450, 1305);
-      } else if (book) {
+    ctx.fillStyle = style.background;
+    ctx.fillRect(0, 0, 900, height);
+    if (customImage) {
+      const imageScale = Math.max(900 / customImage.naturalWidth, height / customImage.naturalHeight);
+      const width = customImage.naturalWidth * imageScale;
+      const imageHeight = customImage.naturalHeight * imageScale;
+      ctx.save();
+      ctx.globalAlpha = Math.min(100, Math.max(0, Number(style.imageOpacity ?? 25))) / 100;
+      ctx.drawImage(customImage, (900 - width) / 2, (height - imageHeight) / 2, width, imageHeight);
+      ctx.restore();
+    }
+    if (!back) {
+      const image = await loadCanvasImage(card.avatarUrl);
+      if (image) {
+        const imageScale = Math.max(900 / image.naturalWidth, 1400 / image.naturalHeight);
+        const width = image.naturalWidth * imageScale;
+        const imageHeight = image.naturalHeight * imageScale;
+        ctx.drawImage(image, (900 - width) / 2, (1400 - imageHeight) / 2, width, imageHeight);
+      }
+      const gradient = ctx.createLinearGradient(0, 650, 0, 1400);
+      gradient.addColorStop(0, 'rgba(0,0,0,0)');
+      gradient.addColorStop(1, 'rgba(0,0,0,.82)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, 900, 1400);
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.font = '700 66px Georgia,serif';
+      ctx.fillText(card.characterName, 450, 1240, 800);
+      ctx.font = '30px system-ui';
+      ctx.fillStyle = '#ffffffcc';
+      ctx.fillText('MUFY · 角色摘录牌', 450, 1305);
+    } else {
+      if (minimal) drawMinimalQuoteDecoration(ctx, style, height);
+      else if (book) {
         ctx.textAlign = 'left';
         ctx.fillStyle = style.accent;
-        ctx.font = `30px ${bookTypeface}`;
-        ctx.fillText(pageCount === 1 ? '摘录' : `摘录 · ${page + 1}/${pageCount}`, 100, 125);
-        ctx.fillStyle = style.textColor;
-        ctx.font = `${bookFont}px ${bookTypeface}`;
-        bookLines.slice(page * pageLineCount, (page + 1) * pageLineCount)
-          .forEach((line, index) => ctx.fillText(line, 100, 235 + index * bookFont * 1.7));
-        ctx.fillRect(100, 1290, 700, 1);
+        ctx.font = `30px ${typeface}`;
+        ctx.fillText('摘录', 100, 125);
+      } else {
+        ctx.strokeStyle = style.accent;
+        ctx.lineWidth = classic ? 10 : 2;
+        const outer = classic ? 28 : 42;
+        ctx.strokeRect(outer, outer, 900 - outer * 2, height - outer * 2);
+        if (classic) {
+          ctx.lineWidth = 2;
+          ctx.strokeRect(52, 52, 796, height - 104);
+        }
+      }
+      if (twoColumns) {
+        ctx.fillStyle = style.accent;
+        ctx.fillRect(margin, 104, contentWidth, 2);
+        ctx.fillRect(449, 133, 2, height - 265);
+      }
+      ctx.fillStyle = style.textColor;
+      ctx.font = `${fontWeight} ${bodyFont}px ${typeface}`;
+      let y = firstBaseline;
+      if (height === 1400 && !twoColumns) {
+        if (classic) y = Math.max(firstBaseline, (height - textHeight) / 2);
+        if (style.theme === 'porcelain') y = Math.max(y, Math.min(315, 1200 - textHeight));
+        if (style.theme === 'moon' || layout === 'verse') y = Math.max(y, 650 - textHeight / 2);
+        if (style.theme === 'moss' && layout !== 'verse') y = Math.max(y, 1040 - textHeight);
+        if (custom) y = style.vertical === 'middle' ? Math.max(firstBaseline, 650 - textHeight / 2)
+          : style.vertical === 'bottom' ? Math.max(firstBaseline, 1160 - textHeight) : firstBaseline;
+      }
+      if (twoColumns) {
+        drawQuotePageColumn(ctx, lines.slice(0, rowCount), margin, columnWidth, y, leading, 'left');
+        drawQuotePageColumn(ctx, lines.slice(rowCount), 900 - margin - columnWidth, columnWidth, y, leading, 'left');
+      } else {
+        drawQuotePageColumn(ctx, lines, margin, columnWidth, y, leading, style.align);
+      }
+      ctx.fillStyle = style.accent;
+      if (book) {
+        ctx.fillRect(100, height - 110, 700, 1);
         if (style.showRole) {
           ctx.textAlign = 'right';
-          ctx.font = `32px ${bookTypeface}`;
-          ctx.fillText(card.characterName, 800, 1350);
+          ctx.font = `32px ${typeface}`;
+          ctx.fillText(card.characterName, 800, height - 50, 700);
         }
-      } else {
-        ctx.strokeStyle = style.accent; ctx.lineWidth = 10; ctx.strokeRect(28, 28, 844, 1344);
-        ctx.lineWidth = 2; ctx.strokeRect(52, 52, 796, 1296);
-        let fontSize = Math.max(30, Number(style.fontSize || 18) * 2.4);
-        let lines = [];
-        do {
-          ctx.font = `${fontSize}px ${style.fontFamily === 'mono' ? 'monospace' : style.fontFamily === 'sans' ? 'sans-serif' : 'serif'}`;
-          lines = canvasQuoteLines(ctx, card.text, 700);
-          if (lines.length * fontSize * 1.65 <= 1030) break;
-          fontSize -= 2;
-        } while (fontSize > 24);
-        ctx.fillStyle = style.textColor;
-        ctx.textAlign = style.align === 'center' ? 'center' : style.align === 'right' ? 'right' : 'left';
-        const x = style.align === 'center' ? 450 : style.align === 'right' ? 800 : 100;
-        const lineHeight = fontSize * 1.65;
-        let y = Math.max(190, (1400 - lines.length * lineHeight) / 2);
-        lines.forEach(line => { ctx.fillText(line, x, y); y += lineHeight; });
-        if (style.showRole) { ctx.textAlign = 'center'; ctx.fillStyle = style.accent; ctx.font = '700 36px serif'; ctx.fillText(card.characterName, 450, 115); }
-        ctx.textAlign = 'right'; ctx.font = '22px system-ui'; ctx.fillStyle = style.accent; ctx.fillText('MUFY · 摘录', 810, 1325);
+      } else if (classic) {
+        if (style.showRole) {
+          ctx.textAlign = 'center';
+          ctx.font = '700 36px serif';
+          ctx.fillText(card.characterName, 450, 115, 700);
+        }
+        ctx.textAlign = 'right';
+        ctx.font = '22px system-ui';
+        ctx.fillText('MUFY · 摘录', 810, height - 75);
+      } else if (style.showRole) {
+        ctx.textAlign = style.theme === 'moon' ? 'center' : 'left';
+        ctx.font = '29px system-ui';
+        const nameX = style.theme === 'moon' ? 450 : margin;
+        const nameY = style.theme === 'moon' && height === 1400 && !twoColumns
+          ? Math.min(height - 92, y + textHeight + Math.max(65, leading)) : height - 92;
+        ctx.fillText(card.characterName, nameX, nameY, style.theme === 'porcelain' ? Math.min(contentWidth, 565) : contentWidth);
       }
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error('无法生成 PNG');
-      const pageSuffix = pageCount === 1 ? '' : `-${page + 1}`;
-      downloadBlob(`${safeName}-摘录-${back ? '文字' : '角色图'}${pageSuffix}.png`, blob);
     }
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('无法生成 PNG，图片过长或当前浏览器内存不足');
+    downloadBlob(`${safeName}-摘录-${back ? '文字' : '角色图'}.png`, blob);
   }
 
   function modelMonitorStatusClass(status) {
@@ -11166,6 +11793,74 @@ roleStateReady = true;
     return rows.filter(row => row.id && row.name);
   }
 
+  function syncManualAutoModelPicker(job) {
+    const picker = panel.querySelector('#mufy-recovery-manual-auto-model');
+    const current = panel.querySelector('#mufy-recovery-manual-auto-model-current');
+    const status = panel.querySelector('#mufy-recovery-manual-auto-model-status');
+    const selected = job ? job.model || MANUAL_AUTO_CHAT_MODEL : loadManualAutoChatModel();
+    const modelKey = model => `${model.modelId}:${model.modelTemplateId}`;
+    const hasDirectLabel = text => /直[连聯联連]|\bdirect(?:[\s_-]*(?:connect(?:ion)?|link))?\b/i.test(text)
+      && !/(?:非|不支持)\s*直[连聯联連]|\b(?:non[\s_-]*direct|indirect)\b/i.test(text);
+    const models = new Map();
+    for (const row of state.modelMonitorRows) {
+      const modelId = Number(row.modelId);
+      const modelTemplateId = Number(row.templateId);
+      if (!Number.isSafeInteger(modelId) || modelId <= 0 || !Number.isSafeInteger(modelTemplateId) || modelTemplateId <= 0) continue;
+      const direct = hasDirectLabel(`${row.name} ${row.group || ''}`);
+      const label = row.group && row.group !== row.name ? `${row.name} · ${row.group}` : row.name;
+      models.set(modelKey({ modelId, modelTemplateId }), {
+        name: row.name,
+        modelId,
+        modelTemplateId,
+        direct,
+        label: direct ? `【直连】${label}` : label
+      });
+    }
+    const selectedKey = selected ? modelKey(selected) : '';
+    if (selectedKey && !models.has(selectedKey)) {
+      const direct = selected.direct === true || hasDirectLabel(selected.name);
+      models.set(selectedKey, { ...selected, direct, label: direct ? `【直连】${selected.name}` : selected.name });
+    }
+    const currentModel = models.get(selectedKey);
+    current.textContent = currentModel
+      ? `${currentModel.direct ? '【直连】' : ''}${currentModel.name}`
+      : '未选择';
+    const options = [['', '请选择模型'],
+      ...[...models].map(([key, model]) => [key, model.label])];
+    if (picker.options.length !== options.length || options.some(([key, label], index) =>
+      picker.options[index].value !== key || picker.options[index].text !== label)) {
+      picker.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
+      picker.options[0].disabled = true;
+    }
+    picker.value = selectedKey;
+    picker.disabled = manualAutoChatProcessing || Boolean(job && !job.paused);
+    status.textContent = state.modelMonitorLoading ? '正在读取模型…'
+      : state.modelMonitorError ? '模型列表读取失败，重新打开选择框可重试。' : '';
+    status.hidden = picker.disabled || !status.textContent;
+    picker.onfocus = () => {
+      if (state.modelMonitorError && !state.modelMonitorLoading && !picker.disabled) {
+        void checkModelMonitor(true);
+      }
+    };
+    picker.onchange = () => {
+      const activeJob = loadManualAutoChatJob();
+      const model = models.get(picker.value);
+      if ((activeJob && (!activeJob.paused || manualAutoChatProcessing)) || !model) { render(); return; }
+      try {
+        const { name, modelId, modelTemplateId, direct } = model;
+        const choice = { name, modelId, modelTemplateId, direct };
+        if (activeJob && !saveManualAutoChatJob({ ...activeJob, model: choice })) {
+          throw new Error('暂停任务模型保存失败');
+        }
+        localStorage.setItem(accountStorageKey(MANUAL_AUTO_CHAT_MODEL_KEY), JSON.stringify(choice));
+      } catch (_) {
+        state.status = '无法保存一键扣数模型，请检查浏览器存储后重试。';
+        showRecoveryNotice(state.status, 'error', 7000);
+      }
+      render();
+    };
+  }
+
   function updateModelMonitorDots() {
     const holder = document.getElementById('mufy-recovery-model-dots');
     if (!holder) return;
@@ -11230,6 +11925,8 @@ roleStateReady = true;
     } finally {
       state.modelMonitorLoading = false;
       renderModelMonitorModal();
+      const manualAutoActions = panel?.querySelector('#mufy-recovery-manual-auto-actions');
+      if (manualAutoActions && !manualAutoActions.hidden) syncManualAutoModelPicker(loadManualAutoChatJob());
     }
   }
 
@@ -11384,6 +12081,13 @@ roleStateReady = true;
     const manualAutoCancel = panel.querySelector('#mufy-recovery-manual-auto-cancel');
     const manualAutoJob = loadManualAutoChatJob();
     if (manualAutoActions) manualAutoActions.hidden = !(state.section === 'favorites' && state.active === 'manualFavoriteChats');
+    if (manualAutoActions && !manualAutoActions.hidden) {
+      if ((!manualAutoJob || manualAutoJob.paused) && !state.manualAutoModelCatalogRequested) {
+        state.manualAutoModelCatalogRequested = true;
+        void checkModelMonitor(true);
+      }
+      syncManualAutoModelPicker(manualAutoJob);
+    }
     if (manualAutoMessage) {
       if (document.activeElement !== manualAutoMessage) manualAutoMessage.value = state.manualAutoChatMessage;
       manualAutoMessage.disabled = Boolean(manualAutoJob && !manualAutoJob.paused);
@@ -11664,7 +12368,7 @@ roleStateReady = true;
           ${row.maskName ? `<div>名称：${esc(row.maskName)}</div>` : ''}
           ${boundNames ? `<div class="mufy-recovery-muted">已绑定角色：${esc(boundNames)}</div>` : ''}
           ${row.description ? `<details><summary>查看面具描述</summary><div class="mufy-recovery-detail">${esc(row.description)}</div></details>` : ''}
-          <div class="mufy-recovery-row-actions">${editButton}<button data-action="save-mask" data-index="${index}">存入面具库</button><button data-action="bind-mask" data-index="${index}">绑定自动面具</button></div>
+          <div class="mufy-recovery-row-actions">${editButton}<button data-action="save-mask" data-index="${index}">存入面具库</button><button data-action="bind-mask" data-index="${index}">绑定面具</button></div>
         </div>
       </div>`;
       }
@@ -11672,9 +12376,9 @@ roleStateReady = true;
         const slots = siteSlotNumbers(row);
         const slotBadge = slots.length ? `<span class="mufy-recovery-site-slot" title="当前网站面具槽位">${esc(slots.join('、'))}</span>` : '';
         const boundNames = boundCharacterNames(row);
-        const bindButton = `<button data-action="bind-mask" data-index="${index}">绑定自动面具</button>`;
+        const bindButton = `<button data-action="bind-mask" data-index="${index}">绑定面具</button>`;
         const unbindButton = libraryMaskBindings(row).length
-          ? `<button data-action="unbind-library-mask" data-index="${index}">取消自动绑定</button>`
+          ? `<button data-action="unbind-library-mask" data-index="${index}">解绑</button>`
           : '';
         return `<div class="mufy-recovery-row">
         <div class="mufy-recovery-info">
@@ -11867,6 +12571,11 @@ roleStateReady = true;
       #mufy-recovery-site-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:6px}
       #mufy-recovery-site-actions button{min-width:0;padding:7px 6px;font-size:12px}
       #mufy-recovery-manual-auto-actions{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:6px;margin-top:6px;padding:7px;border:1px solid #5d5575;border-radius:7px;background:#24222c}
+      #mufy-recovery-manual-auto-actions[hidden]{display:none}
+      #mufy-recovery-manual-auto-model-row{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:6px}
+      #mufy-recovery-manual-auto-model-current{overflow-wrap:anywhere}
+      #mufy-recovery-manual-auto-model-status{grid-column:1/-1}
+      #mufy-recovery-manual-auto-model{width:100%;min-width:0;padding:6px;border:1px solid var(--mufy-panel-border,#555);border-radius:6px;background:var(--mufy-panel-surface,#18181c);color:var(--mufy-panel-text,#fff);font:inherit}
       #mufy-recovery-manual-auto-message{box-sizing:border-box;min-width:0;width:100%;border:1px solid #555;border-radius:6px;background:#18181c;color:#fff;padding:7px 9px;font:inherit}
       .mufy-recovery-auto-delay{display:flex;align-items:center;gap:4px;white-space:nowrap;color:#ccc;font-size:12px}.mufy-recovery-auto-delay input{box-sizing:border-box;width:58px;border:1px solid #555;border-radius:6px;background:#18181c;color:#fff;padding:7px 5px;font:inherit;text-align:center}
       #mufy-recovery-manual-auto-start{background:#5e4f91!important;border-color:#8373bb!important;color:#fff!important;font-weight:700}
@@ -12002,6 +12711,11 @@ roleStateReady = true;
       #mufy-recovery-quote-management,#mufy-recovery-quote-style-modal{box-sizing:border-box;height:100%;overflow:auto}
       #mufy-recovery-quote-management{padding:clamp(14px,4vw,24px)}
       #mufy-recovery-quote-library-body #mufy-recovery-quote-style{width:min(100%,440px);box-sizing:border-box;margin:0 auto;gap:16px;padding:clamp(14px,4vw,24px)}
+      #mufy-recovery-quote-style .mufy-quote-style-picker{grid-column:1/-1;min-width:0;gap:6px;font-size:13px;color:var(--mufy-panel-text)}
+      #mufy-recovery-quote-style .mufy-quote-style-picker select{min-height:44px;padding:8px 12px;border:1px solid var(--mufy-panel-border);border-radius:9px;background:var(--mufy-panel-surface);color:var(--mufy-panel-text);font-size:16px}
+      #mufy-recovery-quote-style .mufy-quote-style-picker select:focus-visible{outline:2px solid var(--mufy-panel-accent);outline-offset:2px}
+      #mufy-recovery-quote-style .mufy-quote-style-field:not(.mufy-quote-style-picker),#mufy-recovery-quote-style .mufy-quote-style-check{color:var(--mufy-panel-text);font-size:12px}
+      #mufy-recovery-quote-style .mufy-quote-style-field:not(.mufy-quote-style-picker) select{min-height:36px;padding:6px 8px;font-size:13px}
       #mufy-recovery-quote-text-form,#mufy-recovery-quote-stage-edit-actions{display:grid;gap:10px;width:min(100%,440px);margin:0 auto}
       #mufy-recovery-quote-text-form{height:100%;grid-template-rows:auto minmax(100px,1fr) auto}
       #mufy-recovery-quote-text-form>button{justify-self:end}
@@ -12022,6 +12736,59 @@ roleStateReady = true;
       #mufy-recovery-quote-preview.theme-paper .mufy-quote-card-content{background:linear-gradient(#ffffff14 1px,transparent 1px),var(--quote-bg);background-size:100% 28px}
       #mufy-recovery-quote-preview.theme-paper .mufy-quote-card-content:before{content:'';border-radius:3px}
       #mufy-recovery-quote-preview.theme-rose .mufy-quote-card-content{background:radial-gradient(circle at 15% 15%,color-mix(in srgb,var(--quote-accent) 32%,transparent),transparent 36%),radial-gradient(circle at 85% 85%,color-mix(in srgb,var(--quote-accent) 20%,transparent),transparent 35%),var(--quote-bg)}
+      #mufy-recovery-quote-preview.quote-minimal .mufy-quote-card-content,
+      #mufy-recovery-quote-style-sample{background:var(--quote-bg);color:var(--quote-color);font:var(--quote-size)/1.7 var(--quote-font);text-align:var(--quote-align);border:1px solid color-mix(in srgb,var(--quote-accent) 28%,transparent);border-radius:12px;box-shadow:0 8px 22px #0002}
+      #mufy-recovery-quote-preview.quote-minimal .mufy-quote-card-content{padding:9% 10% 8%;gap:clamp(7px,3cqh,18px)}
+      #mufy-recovery-quote-style-sample{grid-column:1/-1;position:relative;min-width:0;padding:20px 24px 16px}
+      #mufy-recovery-quote-style-sample[hidden]{display:none}
+      #mufy-recovery-quote-style-sample .mufy-quote-preview-text{max-height:5.1em;overflow:auto}
+      #mufy-recovery-quote-preview.quote-minimal .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample::before{position:static;content:'';display:block;flex:none;width:13%;height:1px;padding:0;border:0;border-radius:0;background:var(--quote-accent)}
+      #mufy-recovery-quote-style-sample::before{margin-bottom:10px}
+      #mufy-recovery-quote-preview.theme-mist .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-mist::before{position:absolute;left:6%;top:7%;bottom:7%;width:2px;height:auto;margin:0}
+      #mufy-recovery-quote-style-sample.theme-mist{padding-inline-start:max(24px,10%)}
+      #mufy-recovery-quote-preview.theme-graphite .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-graphite::before{width:6%;margin-inline:auto}
+      .mufy-quote-minimal-byline{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;color:var(--quote-accent);font:500 .69em/1.5 system-ui}
+      #mufy-recovery-quote-style-sample .mufy-quote-minimal-byline{margin-top:8px}
+      #mufy-recovery-quote-preview.theme-porcelain .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-porcelain::before{position:absolute;inset:auto 10% 8% auto;width:3.6%;height:auto;aspect-ratio:1;margin:0}
+      #mufy-recovery-quote-preview.theme-porcelain .mufy-quote-preview-text{padding-top:15%}
+      #mufy-recovery-quote-preview.theme-porcelain .mufy-quote-minimal-byline,
+      #mufy-recovery-quote-style-sample.theme-porcelain .mufy-quote-minimal-byline{color:var(--quote-color);padding-right:12%;opacity:.75}
+      #mufy-recovery-quote-preview.theme-moon .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-moon::before{position:absolute;inset:-34% -37% auto auto;width:86%;height:auto;aspect-ratio:1;margin:0;border:1px solid var(--quote-accent);border-radius:50%;background:none;opacity:.72}
+      #mufy-recovery-quote-preview.theme-moon .mufy-quote-preview-text{align-content:safe center}
+      #mufy-recovery-quote-preview.theme-moon .mufy-quote-minimal-byline,
+      #mufy-recovery-quote-style-sample.theme-moon .mufy-quote-minimal-byline{text-align:center}
+      #mufy-recovery-quote-preview.theme-moss .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-moss::before{position:absolute;inset:0 auto 0 0;width:3.8%;height:auto;margin:0}
+      #mufy-recovery-quote-preview.theme-moss .mufy-quote-preview-text{align-content:safe end;padding-bottom:12%}
+      #mufy-recovery-quote-preview.theme-berry .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-berry::before{position:absolute;inset:3.6% auto auto 44%;width:12%;height:1.7%;margin:0;opacity:.66}
+      #mufy-recovery-quote-preview.theme-silver .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-silver::before{position:absolute;inset:5% 6.7%;width:auto;height:auto;margin:0;border:1px solid var(--quote-accent);background:none;opacity:.65}
+      #mufy-recovery-quote-style-sample{overflow:hidden}
+      #mufy-recovery-quote-preview.theme-typewriter .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-typewriter::before{position:absolute;inset:5% 7%;width:auto;height:auto;margin:0;border:1px dashed var(--quote-accent);background:none;opacity:.65}
+      #mufy-recovery-quote-preview.theme-terminal .mufy-quote-card-content,
+      #mufy-recovery-quote-style-sample.theme-terminal{background:repeating-linear-gradient(0deg,#0002 0 1px,transparent 1px 4px),var(--quote-bg)}
+      #mufy-recovery-quote-preview.theme-terminal .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-terminal::before{width:19px;height:3px;background:repeating-linear-gradient(90deg,var(--quote-accent) 0 3px,transparent 3px 5px)}
+      #mufy-recovery-quote-preview.theme-custom .mufy-quote-card-content,
+      #mufy-recovery-quote-style-sample.theme-custom{padding-inline:var(--quote-padding);line-height:var(--quote-line-height)}
+      #mufy-recovery-quote-preview.theme-custom .mufy-quote-card-content::before,
+      #mufy-recovery-quote-style-sample.theme-custom::before{position:absolute;inset:0;width:auto;height:auto;margin:0;border:0;background:var(--quote-image) center/cover no-repeat;opacity:var(--quote-image-opacity);pointer-events:none;z-index:0}
+      #mufy-recovery-quote-preview.theme-custom .mufy-quote-minimal-byline,
+      #mufy-recovery-quote-style-sample.theme-custom .mufy-quote-minimal-byline{position:relative;z-index:1}
+      #mufy-recovery-quote-preview.theme-custom .mufy-quote-preview-text{align-content:var(--quote-vertical)}
+      #mufy-recovery-quote-library-modal .theme-custom .mufy-quote-preview-text,
+      #mufy-recovery-quote-library-modal .theme-custom .layout-airy p,
+      #mufy-recovery-quote-library-modal .theme-custom .mufy-quote-columns{line-height:var(--quote-line-height)}
+      #mufy-recovery-quote-custom-controls{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+      #mufy-recovery-quote-custom-controls[hidden],#mufy-recovery-quote-background-file[hidden],#mufy-recovery-quote-font-status[hidden]{display:none!important}
+      #mufy-recovery-quote-font-status{grid-column:1/-1;font-size:12px;color:var(--mufy-panel-muted)}
       #mufy-recovery-quote-inline-editor{box-sizing:border-box;width:100%;min-height:0;resize:none;padding:12px;font:inherit;line-height:1.65}
       /* 3.0 premium visual layer */
       #mufy-recovery-panel{background:var(--mufy-panel-bg,#17151f);border-color:var(--mufy-panel-border,#ffffff24);border-radius:18px;box-shadow:0 24px 70px #0008,inset 0 1px #ffffff14;backdrop-filter:blur(22px) saturate(1.08)}
@@ -12136,11 +12903,17 @@ roleStateReady = true;
       #mufy-recovery-panel[data-section="roles"] .mufy-recovery-row{margin:0;border-width:0 0 1px;border-radius:0;background:none!important}
       .mufy-role-record{font-size:11px;color:var(--mufy-panel-muted);overflow-wrap:anywhere}
       .mufy-role-record summary{cursor:pointer;width:max-content}
-      #mufy-recovery-panel .theme-book .mufy-quote-card-content{border:1px solid color-mix(in srgb,var(--quote-accent) 28%,transparent);box-shadow:0 6px 18px #0002;gap:10px;text-align:left;font-family:"Noto Serif SC","Songti SC",SimSun,serif;line-height:1.7}
+      #mufy-recovery-panel .theme-book .mufy-quote-card-content{border:1px solid color-mix(in srgb,var(--quote-accent) 28%,transparent);box-shadow:0 6px 18px #0002;gap:10px;line-height:1.7}
       .theme-book .mufy-quote-card-content::before{display:none}
       .mufy-quote-book-kicker,.mufy-quote-book-byline{font-size:.75em;color:var(--quote-accent)}
       .mufy-quote-book-byline{border-top:1px solid currentColor;padding-top:7px;text-align:right}
-      .theme-book .mufy-quote-preview-text p{margin:0 0 .75em;text-indent:2em}
+      #mufy-recovery-quote-library-modal .mufy-quote-preview-text{font-weight:var(--quote-weight,400)}
+      .theme-book .layout-auto p,.layout-indent p{margin:0 0 .75em;text-indent:2em}
+      #mufy-recovery-quote-library-modal .layout-verse{align-content:safe center;text-align:center;line-height:1.9}
+      .layout-airy p{margin:0 0 1em;line-height:1.9}
+      .layout-newspaper .mufy-quote-columns{columns:2 5.5em;column-gap:1.15em;column-rule:1px solid var(--quote-accent);border-top:1px solid var(--quote-accent);padding-top:.65em;font-size:.8em;line-height:1.7;text-align:left}
+      .layout-newspaper p{margin:0;text-indent:2em}
+      #mufy-recovery-quote-style-sample.theme-typewriter{padding-inline:max(24px,10%)}
       .mufy-quote-export-options,.mufy-quote-export-options label{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
       .mufy-quote-export-options{justify-content:space-between;padding:8px 12px;border:1px solid var(--mufy-panel-border);border-radius:10px}
       #mufy-recovery-panel ::-webkit-scrollbar{width:7px;height:7px}#mufy-recovery-panel ::-webkit-scrollbar-track{background:transparent}#mufy-recovery-panel ::-webkit-scrollbar-thumb{border:2px solid transparent;border-radius:999px}
@@ -12295,7 +13068,7 @@ roleStateReady = true;
 <li><strong>收藏作者的全部角色：</strong><ol><li>进入「角色」→「作者合集」，找到作者，点右侧收藏按钮。</li><li>打开作者主页，进入助手「收藏」→「网页」，依次点「获取收藏状态」「全选未收藏」「立即收藏」。</li></ol></li>
 <li><strong>整理或删除收藏夹：</strong>进入「收藏」→「收藏夹」，可按作者整理角色，也可筛选空收藏夹或批量删除。删除收藏夹会保留角色收藏。</li>
 <li><strong>收藏：</strong>点角色卡片上的星星收藏或取消收藏。有分享链接时优先用分享链接收藏。</li>
-<li><strong>普通角色一键扣数：</strong>进入「收藏」→「普通待聊」，可修改发送内容，再点「一键扣数」。接口发送固定使用 MUMU-1.5。发送结果不明确时会暂停，请先核对聊天记录。任务可以停止、继续或取消。</li>
+<li><strong>普通角色一键扣数：</strong>进入「收藏」→「普通待聊」，可修改内容并选择模型，再点「一键扣数」。新任务必须先选模型，暂停时可以更换。发送结果不明确时会暂停，请先核对聊天记录。任务可以停止、继续或取消。</li>
 <li><strong>完整导出当前聊天：</strong>打开要导出的对话，再到助手「聊天记录」点「导出当前聊天」。下载的 ZIP 内含 HTML 和 TXT。再点一次可停止导出。</li>
 <li><strong>根据聊天内容找角色：</strong>进入「聊天记录」，输入关键词后点「搜索」。可选全部或指定角色。单角色至少输入 1 个字，全部角色至少 2 个字。点「打开并定位」回到原对话。</li>
 <li><strong>角色回复摘录：</strong>选中回复里的文字，点该条回复的「⋯」→「摘录」，再点「收藏到牌组」。直接点「摘录」可选中整条回复。进入助手「摘录」可查看、编辑或导出。
@@ -12318,7 +13091,7 @@ roleStateReady = true;
 <summary>查看图文教程</summary>
 <ol>
 <li><figure><figcaption>在 Mufy 网站编辑面具并保存</figcaption><img data-tutorial-src="https://cloudflare-imgbed-6na.pages.dev/file/1794171977017_%E5%B1%8F%E5%B9%95%E6%88%AA%E5%9B%BE_2026-11-09_044649.png" alt="在 Mufy 网站编辑面具并保存" loading="lazy"></figure></li>
-<li><figure><figcaption>进入助手的面具分区，存入面具库后选择「绑定自动面具」</figcaption><img data-tutorial-src="https://cloudflare-imgbed-6na.pages.dev/file/1794172006639_%E5%B1%8F%E5%B9%95%E6%88%AA%E5%9B%BE_2026-11-09_045023.png" alt="进入助手的面具分区，存入面具库后选择「绑定自动面具」" loading="lazy"></figure></li>
+<li><figure><figcaption>进入助手的面具分区，存入面具库后选择「绑定面具」</figcaption><img data-tutorial-src="https://cloudflare-imgbed-6na.pages.dev/file/1794172006639_%E5%B1%8F%E5%B9%95%E6%88%AA%E5%9B%BE_2026-11-09_045023.png" alt="进入助手的面具分区，存入面具库后选择「绑定面具」" loading="lazy"></figure></li>
 </ol>
 </details>
 </li>
@@ -12377,8 +13150,19 @@ roleStateReady = true;
             </div>
           </div>
           <div id="mufy-recovery-quote-style-modal" hidden><div id="mufy-recovery-quote-style">
-          <label class="mufy-quote-style-field">样式<select data-quote-style="theme"><option value="tarot">塔罗</option><option value="dark">简约深色</option><option value="paper">纸张</option><option value="rose">柔和花色</option><option value="book">书页 · 首行缩进</option></select></label>
-          <label class="mufy-quote-style-field">字体<select data-quote-style="fontFamily"><option value="serif">衬线</option><option value="sans">简洁</option><option value="mono">等宽</option></select></label>
+          <label class="mufy-quote-style-field mufy-quote-style-picker">样式<select data-quote-style="theme"><option value="tarot">塔罗</option><option value="dark">简约深色</option><option value="paper">纸张</option><option value="rose">柔和花色</option><option value="book">书页 · 首行缩进</option>${Object.entries(MINIMAL_QUOTE_THEMES).map(([key, theme]) => `<option value="${key}">${esc(theme.label)}</option>`).join('')}</select></label>
+          <div id="mufy-recovery-quote-style-sample" aria-label="摘录样式预览" hidden></div>
+          <label class="mufy-quote-style-field">字体<select data-quote-style="fontFamily"><option value="serif">经典衬线</option><option value="song">宋体</option><option value="kai">楷体</option><option value="sans">现代黑体</option><option value="bold">粗黑体</option><option value="round">圆体</option><option value="mono">等宽</option><option value="typewriter">打字机</option><option value="pixel">像素优先</option></select></label>
+          <label class="mufy-quote-style-field">排版<select data-quote-style="layout"><option value="auto">跟随牌面</option><option value="indent">首行缩进</option><option value="newspaper">报纸双栏</option><option value="verse">短诗居中</option><option value="airy">段落留白</option></select></label>
+          <small id="mufy-recovery-quote-font-status" hidden></small>
+          <div id="mufy-recovery-quote-custom-controls" hidden>
+            <button type="button" id="mufy-recovery-quote-background-select">选择本地背景图</button><button type="button" id="mufy-recovery-quote-background-clear">移除背景图</button>
+            <input type="file" id="mufy-recovery-quote-background-file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+            <label class="mufy-quote-style-field">图片透明度<input data-quote-style="imageOpacity" type="range" min="0" max="100" step="5"></label>
+            <label class="mufy-quote-style-field">文字行距<input data-quote-style="lineHeight" type="range" min="1.2" max="2.4" step=".1"></label>
+            <label class="mufy-quote-style-field">两侧留白<input data-quote-style="padding" type="range" min="6" max="20" step="1"></label>
+            <label class="mufy-quote-style-field">文字位置<select data-quote-style="vertical"><option value="top">靠上</option><option value="middle">垂直居中</option><option value="bottom">靠下</option></select></label>
+          </div>
           <label class="mufy-quote-style-field">背景色<input data-quote-style="background" type="color"></label><label class="mufy-quote-style-field">文字色<input data-quote-style="textColor" type="color"></label>
           <label class="mufy-quote-style-field">装饰色<input data-quote-style="accent" type="color"></label><label class="mufy-quote-style-field">字号<input data-quote-style="fontSize" type="range" min="12" max="28" step="1"></label>
           <label class="mufy-quote-style-field">对齐<select data-quote-style="align"><option value="left">左对齐</option><option value="center">居中</option><option value="right">右对齐</option></select></label><label class="mufy-quote-style-check"><input data-quote-style="showRole" type="checkbox">显示角色名称</label>
@@ -12412,7 +13196,7 @@ roleStateReady = true;
           <form id="mufy-recovery-folder-search"><input id="mufy-recovery-folder-search-query" type="search" placeholder="搜索收藏夹名称或 ID" aria-label="搜索收藏夹名称或 ID"><button type="submit" disabled>搜索</button></form>
           <label id="mufy-recovery-auto-folder-label"><input id="mufy-recovery-auto-add-favorite-folder" type="checkbox"><span>收藏后自动放入收藏夹<small>关闭后仍会正常收藏角色，只是不再自动按作者归入收藏夹；手动整理功能不受影响。</small></span></label>
           <div id="mufy-recovery-site-actions"><button id="mufy-recovery-refresh-favorite-states">获取收藏状态</button><button id="mufy-recovery-select-unfavorite-site">全选未收藏</button><button id="mufy-recovery-queue-site-for-chat">加入普通待聊</button><button id="mufy-recovery-clear-site-selection">全选</button><button id="mufy-recovery-refresh-site-rows" title="刷新当前网站页面并重新捕获，之后翻页会继续自动获取">重新获取</button><button id="mufy-recovery-clear-site-rows">清空结果</button></div>
-          <div id="mufy-recovery-manual-auto-actions" hidden><input id="mufy-recovery-manual-auto-message" type="text" maxlength="500" value="${esc(state.manualAutoChatMessage)}" aria-label="一键扣数发送内容"><label class="mufy-recovery-auto-delay">间隔 <input id="mufy-recovery-manual-auto-delay-min" type="number" min="0" max="300" step="1" value="${esc(state.manualAutoChatDelayMin)}" aria-label="随机冷却最短秒数">～<input id="mufy-recovery-manual-auto-delay-max" type="number" min="0" max="300" step="1" value="${esc(state.manualAutoChatDelayMax)}" aria-label="随机冷却最长秒数"> 秒</label><button id="mufy-recovery-manual-auto-start">一键扣数</button><button id="mufy-recovery-manual-auto-cancel" hidden>取消任务</button><button id="mufy-recovery-manual-chat-next" title="按普通待聊列表顺序打开角色；再次点击视为当前角色已处理并前往下一个">下一个</button></div>
+          <div id="mufy-recovery-manual-auto-actions" hidden><div id="mufy-recovery-manual-auto-model-row"><label for="mufy-recovery-manual-auto-model">当前模型 <strong id="mufy-recovery-manual-auto-model-current"></strong></label><select id="mufy-recovery-manual-auto-model" aria-label="选择一键扣数模型"></select><small id="mufy-recovery-manual-auto-model-status" role="status" hidden></small></div><input id="mufy-recovery-manual-auto-message" type="text" maxlength="500" value="${esc(state.manualAutoChatMessage)}" aria-label="一键扣数发送内容"><label class="mufy-recovery-auto-delay">间隔 <input id="mufy-recovery-manual-auto-delay-min" type="number" min="0" max="300" step="1" value="${esc(state.manualAutoChatDelayMin)}" aria-label="随机冷却最短秒数">～<input id="mufy-recovery-manual-auto-delay-max" type="number" min="0" max="300" step="1" value="${esc(state.manualAutoChatDelayMax)}" aria-label="随机冷却最长秒数"> 秒</label><button id="mufy-recovery-manual-auto-start">一键扣数</button><button id="mufy-recovery-manual-auto-cancel" hidden>取消任务</button><button id="mufy-recovery-manual-chat-next" title="按普通待聊列表顺序打开角色；再次点击视为当前角色已处理并前往下一个">下一个</button></div>
         </div>
         <div id="mufy-recovery-chat-section" hidden>
           <form id="mufy-recovery-chat-search-form">
@@ -12652,11 +13436,26 @@ roleStateReady = true;
       event.preventDefault();
       quotePreview.click();
     };
+    const quoteBackgroundFile = panel.querySelector('#mufy-recovery-quote-background-file');
+    panel.querySelector('#mufy-recovery-quote-background-select').onclick = () => quoteBackgroundFile.click();
+    quoteBackgroundFile.onchange = () => {
+      if (quoteBackgroundFile.files?.[0]) void saveQuoteBackground(quoteBackgroundFile.files[0]);
+      quoteBackgroundFile.value = '';
+    };
+    panel.querySelector('#mufy-recovery-quote-background-clear').onclick = () => void saveQuoteBackground(null);
     panel.querySelectorAll('[data-quote-style]').forEach(control => {
       const updateQuoteStyle = () => {
         const key = control.dataset.quoteStyle;
         const value = control.type === 'checkbox' ? control.checked : control.type === 'range' ? Number(control.value) : control.value;
-        state.quoteStyle = { ...state.quoteStyle, [key]: value };
+        const theme = state.quoteStyle.theme;
+        if (minimalQuoteTheme(theme) && ['background', 'textColor', 'accent', 'fontFamily', 'align', 'padding', 'lineHeight', 'imageOpacity', 'vertical'].includes(key)) {
+          const options = state.quoteStyle.minimalOptions;
+          state.quoteStyle = { ...state.quoteStyle, minimalOptions: { ...options, [theme]: { ...options?.[theme], [key]: value } } };
+        } else if (theme === 'book' && ['fontFamily', 'align'].includes(key)) {
+          state.quoteStyle = { ...state.quoteStyle, bookOptions: { ...state.quoteStyle.bookOptions, [key]: value } };
+        } else {
+          state.quoteStyle = { ...state.quoteStyle, [key]: value };
+        }
         saveQuoteStyle();
         renderQuoteLibraryModal();
       };
@@ -13098,7 +13897,7 @@ roleStateReady = true;
       const button = event.target.closest('button[data-action]');
       if (!button) return;
       const row = button.dataset.characterId
-        ? [...state.visibleRows, ...allRoleRows(), ...state.siteSearchRows].find(item => item.characterId === button.dataset.characterId)
+        ? [...state.visibleRows, ...allRoleRows(), ...state.siteSearchRows, ...state.roleHistory].find(item => item.characterId === button.dataset.characterId)
         : state.visibleRows[Number(button.dataset.index)];
       if (!row) return;
       if (button.dataset.action === 'manual-chat-done') {
@@ -13114,6 +13913,8 @@ roleStateReady = true;
       if (button.dataset.action === 'favorite-role') favoriteRole(row);
       if (button.dataset.action === 'unfavorite-role') unfavoriteRole(row);
       if (button.dataset.action === 'archive-role') recoverArchivesForCharacter(row);
+      if (button.dataset.action === 'refresh-archives') recoverArchivesForCharacter(row, true);
+      if (button.dataset.action === 'refresh-role-session') void refreshSingleRoleSession(row);
       if (button.dataset.action === 'copy-mask') copyMaskInfo(row);
       if (button.dataset.action === 'edit-site-mask') openSiteMaskEditor(row);
       if (button.dataset.action === 'edit-library-mask') openLibraryMaskEditor(row);
@@ -13185,6 +13986,7 @@ roleStateReady = true;
     installAccountSwitchLoginAssist();
     startModelMonitor();
     startScriptUpdateCheck();
+    setTimeout(() => installExactRoleFallback(), 700);
     render();
     setTimeout(() => {
       const manualAutoJob = loadManualAutoChatJob();
@@ -13260,7 +14062,6 @@ roleStateReady = true;
       render();
     }, 1600);
     setTimeout(() => locatePendingChatJump(), 1400);
-    setTimeout(() => installExactRoleFallback(), 700);
     resumeFavoriteFolderJump();
   }
 
